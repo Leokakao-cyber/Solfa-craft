@@ -1,11 +1,32 @@
-<div align="center">
+# SolfaCraft
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Full-stack Tonic Sol-fa, SATB, and Staff Notation songwriting studio built with React, Vite, Express, and `@google/genai`.
 
-  <h1>Built with AI Studio</h2>
+## Project Structure
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+All app code, configuration, and declared packages live in this single folder:
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+- `package.json` — all runtime & dev dependencies (`abcjs`, `jspdf`, `docx`, `tesseract.js`, `@google/genai`, `express`, `react`, `vite`, etc.)
+- `server.ts` — Express API server (voice transcription, PDF/image/script scanning & balancing, playback arrangement, and Vite dev middleware)
+- `src/` — React frontend (Studio, Voice Scan, Scan & PDF, Songbook, offline pitch scan, offline OCR, and Web Audio ensemble engine)
+- `public/` — static public assets
+- `.env.example` — environment variable template
 
-</div>
+## Run Locally or in Antigravity
+
+1. Install dependencies (this restores all packages inside `node_modules/`):
+   ```bash
+   npm install
+   ```
+2. Copy `.env.example` to `.env` and add your key:
+   ```env
+   GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+   ```
+3. Start the app (port 3000):
+   ```bash
+   npm run dev
+   ```
+4. Build for production:
+   ```bash
+   npm run build
+   ```

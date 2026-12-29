@@ -1,0 +1,6 @@
+{
+  "name": "SolfaCraft",
+  "description": "Write, sing, and scan songs into aligned Tonic Sol-fa and Staff Notation with PDF and Word export.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
