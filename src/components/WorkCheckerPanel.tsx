@@ -128,7 +128,7 @@ export function WorkCheckerPanel({
                 return (
                   <div
                     key={issue.id}
-                    className="px-4 py-2.5 flex items-start justify-between gap-3 text-xs"
+                    className="px-4 py-3 flex items-start justify-between gap-3 text-sm"
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
                       <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${SEVERITY_COLOR[issue.severity]}`} />
@@ -136,16 +136,16 @@ export function WorkCheckerPanel({
                         <span className="font-semibold text-[#141416]">
                           {issue.sectionLabel}, Line {issue.lineNumber}
                         </span>
-                        <span className="mx-1.5 text-stone-400">·</span>
-                        <span className="text-stone-500">{issue.category}</span>
-                        <p className="text-stone-700 mt-0.5">{issue.message}</p>
+                        <span className="mx-1.5 text-stone-500">·</span>
+                        <span className="text-stone-700">{issue.category}</span>
+                        <p className="text-stone-800 mt-0.5">{issue.message}</p>
                       </div>
                     </div>
                     {canAutoFix && (
                       <button
                         type="button"
                         onClick={onAutoTidy}
-                        className="shrink-0 px-2.5 py-1 text-[11px] font-medium rounded border border-stone-200 bg-stone-50 text-blue-700 hover:bg-blue-50 hover:border-blue-200 transition-colors cursor-pointer"
+                        className="shrink-0 px-3 py-1.5 text-sm font-medium rounded border border-stone-300 bg-stone-50 text-blue-700 hover:bg-blue-50 hover:border-blue-300 transition-colors cursor-pointer"
                       >
                         Fix Now
                       </button>
@@ -157,7 +157,7 @@ export function WorkCheckerPanel({
           )}
         </div>
       ) : (
-        <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-6 text-xs text-stone-700">
+        <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-6 text-sm text-stone-800">
           <div className="space-y-3">
             <h4 className="text-sm font-semibold text-[#141416]">Tonic Sol-fa Punctuation Rules</h4>
             <ul className="space-y-1.5 leading-relaxed">
@@ -217,6 +217,17 @@ export function WorkCheckerPanel({
                 </tr>
               </tbody>
             </table>
+
+            <div className="pt-2 space-y-1.5">
+              <h5 className="text-sm font-semibold text-[#141416]">Nigerian &amp; Compound Song Timings</h5>
+              <ul className="space-y-1 text-sm leading-relaxed text-stone-700">
+                <li><strong className="text-stone-800">12/8</strong> — Nigerian worship &amp; Highlife swing (4×3 or 6×2).</li>
+                <li><strong className="text-stone-800">6/8</strong> — Praise, Alujo &amp; hymns (2×3 or 3×2 hemiola).</li>
+                <li><strong className="text-stone-800">9/8</strong> — Triple compound Afro-praise (3×3).</li>
+                <li><strong className="text-stone-800">4/4 &amp; 2/2</strong> — Afrobeat, Highlife, Juju &amp; fast praise.</li>
+                <li><strong className="text-stone-800">7/8 &amp; 5/4</strong> — Syncopated Afro-fusion (2+2+3 / 3+2).</li>
+              </ul>
+            </div>
           </div>
         </div>
       )}

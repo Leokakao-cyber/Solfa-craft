@@ -1,9 +1,15 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowUp, Menu } from 'lucide-react';
 import type { AppView, ScriptSetupConfig, Song, SongSection } from './types/song';
 import { SAMPLE_SONGS } from './lib/sampleSongs';
 import { createId } from './lib/musicUtils';
 import { getPurposeMeta } from './lib/solfaRules';
 import { StudioView } from './components/StudioView';
+import {
+  AppDrawer,
+  type StudioMenuActions,
+  type StudioMenuSnapshot,
+} from './components/AppDrawer';
 
 const VoiceScanView = lazy(() =>
   import('./components/VoiceScanView').then((m) => ({ default: m.VoiceScanView }))
@@ -105,13 +111,6 @@ function buildSongFromSetup(config: ScriptSetupConfig): Song {
   };
 }
 
-const NAV_ITEMS: Array<{ id: AppView; label: string }> = [
-  { id: 'studio', label: 'Studio' },
-  { id: 'voice', label: 'Voice Scan' },
-  { id: 'scan', label: 'Scan & PDF' },
-  { id: 'songbook', label: 'Songbook' },
-];
-
 export default function App() {
   const [view, setView] = useState<AppView>('studio');
   const [songs, setSongs] = useState<Song[]>(loadInitialSongs);
@@ -127,6 +126,27 @@ export default function App() {
   const [transpose, setTranspose] = useState(0);
   const [exportTarget, setExportTarget] = useState<Song | null>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showScrollButton, setShowScrollButton] = useState(false);
+  const [studioSnapshot, setStudioSnapshot] = useState<StudioMenuSnapshot | null>(null);
+  const studioActionsRef = useRef<StudioMenuActions | null>(null);
+
+  useEffect(() => {
+    const onScroll = () => {
+      setShowScrollButton(window.scrollY > 140);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  const handleRegisterStudioMenu = useCallback(
+    (snapshot: StudioMenuSnapshot, actions: StudioMenuActions) => {
+      setStudioSnapshot(snapshot);
+      studioActionsRef.current = actions;
+    },
+    []
+  );
 
   const activeSong = songs.find((s) => s.id === activeSongId) || songs[0] || SAMPLE_SONGS[0];
 
@@ -251,74 +271,39 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F6F4] text-[#141416]">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 bg-[#F6F6F4]/95 backdrop-blur border-b border-stone-200 no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-8">
+      {/* Clean Static Top Bar (scroll floating button takes over when scrolling) */}
+      <header className="bg-[#F6F6F4] border-b border-stone-200 no-print">
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-4">
           <button
             type="button"
             onClick={() => setView('studio')}
-            className="font-display text-xl font-semibold tracking-tight text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-display text-2xl font-semibold tracking-tight text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
           >
             SolfaCraft
           </button>
 
-          <nav
-            aria-label="Primary navigation"
-            className="hidden md:flex items-center gap-7 text-sm font-medium"
-          >
-            {NAV_ITEMS.map((item) => {
-              const active = view === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setView(item.id)}
-                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'border-blue-700 text-[#141416]'
-                      : 'border-transparent text-stone-600 hover:text-[#141416]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          <button
-            type="button"
-            onClick={() => setExportTarget(activeSong)}
-            className="px-4 py-2 text-xs font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Export Score
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setExportTarget(activeSong)}
+              className="px-4 py-2 text-sm font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Export Score
+            </button>
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              aria-label="Open menu"
+              aria-expanded={menuOpen}
+              className="w-10 h-10 inline-flex items-center justify-center rounded-lg border border-stone-300 bg-white text-[#141416] hover:bg-stone-100 transition-colors shrink-0 cursor-pointer"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+          </div>
         </div>
-
-        <nav
-          aria-label="Mobile navigation"
-          className="md:hidden flex items-center gap-4 px-5 py-2 border-t border-stone-200 overflow-x-auto text-xs font-medium"
-        >
-          {NAV_ITEMS.map((item) => {
-            const active = view === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setView(item.id)}
-                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'border-blue-700 text-[#141416]'
-                    : 'border-transparent text-stone-600'
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
       </header>
 
-      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-7 md:py-9">
+      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-6 md:py-8">
         {view === 'studio' && (
           <StudioView
             song={activeSong}
@@ -326,6 +311,7 @@ export default function App() {
             onTransposeChange={setTranspose}
             onUpdateSong={handleUpdateSong}
             onOpenNewScriptWizard={() => setShowSetupWizard(true)}
+            onRegisterMenu={handleRegisterStudioMenu}
           />
         )}
 
@@ -377,11 +363,47 @@ export default function App() {
       </main>
 
       <footer className="border-t border-stone-200 bg-[#F6F6F4] no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-5 flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500">
-          <span>SolfaCraft · Tonic Sol-fa, SATB &amp; Staff Notation Studio</span>
-          <span>Scripts save automatically on this device · Export anytime to PDF or Word</span>
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-6 flex flex-wrap items-center justify-between gap-3 text-sm text-stone-700">
+          <span className="font-medium">A production of Kakaos©</span>
+          <span>We build things worth interacting with</span>
         </div>
       </footer>
+
+      {/* Floating Scroll & Hamburger Button — appears only when scrolling */}
+      {showScrollButton && !menuOpen && (
+        <div className="fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-full border border-stone-300 bg-white/95 backdrop-blur p-1.5 shadow-lg no-print">
+          <button
+            type="button"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            aria-label="Scroll to top"
+            title="Back to top"
+            className="w-10 h-10 inline-flex items-center justify-center rounded-full text-stone-800 hover:bg-stone-100 transition-colors cursor-pointer"
+          >
+            <ArrowUp className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMenuOpen(true)}
+            aria-label="Open menu"
+            title="Open menu"
+            className="inline-flex items-center gap-2 px-4 h-10 rounded-full bg-[#141416] text-white text-sm font-medium hover:bg-[#27272A] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Menu className="w-4 h-4" />
+            Menu
+          </button>
+        </div>
+      )}
+
+      <AppDrawer
+        open={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        view={view}
+        onSelectView={setView}
+        onNewScript={() => setShowSetupWizard(true)}
+        onExportScore={() => setExportTarget(activeSong)}
+        studioSnapshot={studioSnapshot}
+        studioActions={studioActionsRef.current}
+      />
 
       {showSetupWizard && (
         <Suspense fallback={null}>

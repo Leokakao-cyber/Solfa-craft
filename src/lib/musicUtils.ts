@@ -2,32 +2,61 @@ import type { Song, SongSection } from '../types/song';
 
 export const MUSICAL_KEYS = [
   'C',
-  'G',
+  'Db',
   'D',
-  'A',
+  'Eb',
   'E',
   'F',
-  'Bb',
-  'Eb',
+  'Gb',
+  'G',
   'Ab',
+  'A',
+  'Bb',
+  'B',
   'Am',
-  'Em',
+  'Bbm',
+  'Bm',
+  'Cm',
+  'C#m',
   'Dm',
+  'Ebm',
+  'Em',
+  'Fm',
+  'F#m',
   'Gm',
+  'G#m',
 ];
 
-export const TIME_SIGNATURES = ['4/4', '3/4', '6/8', '2/4', '12/8', '2/2'];
+export const TIME_SIGNATURES = ['4/4', '3/4', '6/8', '12/8', '9/8', '2/4', '2/2', '5/4', '7/8'];
+
+export const TIME_SIGNATURE_LABELS: Record<string, string> = {
+  '4/4': '4/4 — Standard / Praise / Afrobeat / Highlife',
+  '3/4': '3/4 — Slow Hymn / Waltz',
+  '6/8': '6/8 — Nigerian Praise / Alujo / Hymn (2×3)',
+  '12/8': '12/8 — Nigerian Worship / Highlife Swing (4×3)',
+  '9/8': '9/8 — Triple Compound / Afro-Praise (3×3)',
+  '2/4': '2/4 — Fast Praise / Makossa / March',
+  '2/2': '2/2 — Cut Time / Fast Highlife',
+  '5/4': '5/4 — Asymmetric Groove (3+2)',
+  '7/8': '7/8 — Afro-Fusion (2+2+3)',
+};
 
 export const SONG_STYLES = [
+  'Nigerian Gospel',
+  'Highlife',
+  'Afro-Praise',
+  'Afrobeat',
+  'Juju',
+  'Alujo',
+  'Makossa',
   'Gospel',
   'Hymn',
   'Choir (SATB)',
+  'Worship',
   'Classical',
   'Ballad',
   'Folk',
-  'Afrobeat',
   'Pop',
-  'Worship',
   'Acoustic',
 ];
 
@@ -115,7 +144,7 @@ export function hydrateSong(
     : [];
 
   const rawArr = partial.arrangement;
-  const validStyles = ['ballad', 'rhythmic', 'arpeggio', 'hymn'] as const;
+  const validStyles = ['ballad', 'rhythmic', 'arpeggio', 'hymn', 'highlife', 'afro-gospel'] as const;
   const arrangement =
     rawArr && typeof rawArr === 'object'
       ? {

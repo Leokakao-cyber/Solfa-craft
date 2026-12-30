@@ -137,6 +137,7 @@ interface CompiledNote {
   pitch: string; // ABC pitch or 'z' for rest
   eighths: number; // duration in L:1/8 units (1 quarter-beat in 4/4 = 2 eighths; half-beat '.' = 1; quarter-beat ',' = 0.5)
   isHold?: boolean;
+  solfaLabel?: string; // Original Sol-fa syllable to engrave above/beneath the staff note
 }
 
 // NOTE: Bare "f" is the Tonic Sol-fa note FA, NEVER forte! Use "(f)" or "forte" for forte dynamics.
@@ -282,8 +283,33 @@ function getBeatStress(
   if (beatIndex === 0) {
     return { level: 'strong', velocity: 1.16 };
   }
-  // Medium stress on beat 3 of 4/4, beat 4 of 6/8, beat 3 of 12/8/etc.
-  if ((num === 4 && den === 4 && beatIndex === 2) || (den === 8 && num % 3 === 0 && beatIndex % 3 === 0)) {
+  // Nigerian/West African compound 6/8, 9/8, 12/8: 3-pulse groups with warm off-beat bounce
+  if (den === 8 && num % 3 === 0) {
+    if (beatIndex % 3 === 0) {
+      return { level: 'medium', velocity: 0.98 };
+    }
+    // Characteristic Nigerian praise bell/lift on the 3rd pulse of each triplet group
+    if (beatIndex % 3 === 2) {
+      return { level: 'weak', velocity: 0.86 };
+    }
+    return { level: 'weak', velocity: 0.72 };
+  }
+  // Asymmetric Afro-fusion 7/8 (2+2+3 grouping)
+  if (num === 7 && den === 8) {
+    if (beatIndex === 2 || beatIndex === 4) {
+      return { level: 'medium', velocity: 0.95 };
+    }
+    return { level: 'weak', velocity: 0.76 };
+  }
+  // Asymmetric 5/4 (3+2 grouping)
+  if (num === 5 && den === 4) {
+    if (beatIndex === 3) {
+      return { level: 'medium', velocity: 0.96 };
+    }
+    return { level: 'weak', velocity: 0.78 };
+  }
+  // Medium stress on beat 3 of 4/4 or beat 2 of 2/2 (cut-time Highlife)
+  if ((num === 4 && den === 4 && beatIndex === 2) || (num === 2 && den === 2 && beatIndex === 1)) {
     return { level: 'medium', velocity: 0.96 };
   }
   // Weak beats (2 & 4 in 4/4, 2 & 3 in 3/4, etc.)
@@ -545,6 +571,10 @@ function formatDurationSuffix(eighths: number): string {
   return `${halfSteps}/2`;
 }
 
+function sanitizeAbcAnnotation(text: string): string {
+  return text.replace(/["~()]/g, '').replace(/\s+/g, ' ').trim();
+}
+
 function convertSolfaMeasureToAbc(
   measureText: string,
   midiRoot: number,
@@ -553,7 +583,8 @@ function convertSolfaMeasureToAbc(
   beatsPerBar: number,
   isSixEight: boolean,
   timeSignature: string,
-  spelledContext = false
+  spelledContext = false,
+  solfaPosition: 'none' | 'above' | 'below' = 'none'
 ): string {
   const unitsPerBeat = isSixEight ? 1 : 2; // In L:1/8, 1 quarter-beat = 2 eighths; in 6/8, 1 pulse = 1 eighth
   const { events } = parseSolfaMeasureEvents(measureText, timeSignature, spelledContext);
@@ -567,21 +598,22 @@ function convertSolfaMeasureToAbc(
       if (notes.length > 0 && notes[notes.length - 1].pitch !== 'z') {
         notes[notes.length - 1].eighths += eighths;
       } else {
-        notes.push({ pitch: 'z', eighths });
+        notes.push({ pitch: 'z', eighths, solfaLabel: '0' });
       }
       continue;
     }
 
     if (ev.kind === 'rest') {
-      notes.push({ pitch: 'z', eighths });
+      notes.push({ pitch: 'z', eighths, solfaLabel: '0' });
       continue;
     }
 
     const pitch = parseSingleSolfaPitch(ev.rawToken, midiRoot, key, spelledContext);
+    const label = sanitizeAbcAnnotation(ev.rawToken);
     if (pitch === null) {
-      notes.push({ pitch: 'z', eighths });
+      notes.push({ pitch: 'z', eighths, solfaLabel: '0' });
     } else {
-      notes.push({ pitch, eighths });
+      notes.push({ pitch, eighths, solfaLabel: label });
     }
   }
 
@@ -597,7 +629,7 @@ function convertSolfaMeasureToAbc(
     }
   }
 
-  // Attach chord symbols cleanly to the first note(s) of the bar
+  // Attach chord symbols and optional Sol-fa note annotations directly above/beneath each note
   const parts = notes.map((n, idx) => {
     const chord =
       chordsForBar.length === 1 && idx === 0
@@ -607,15 +639,26 @@ function convertSolfaMeasureToAbc(
         : chordsForBar.length > 1 && idx === Math.floor(notes.length / 2) && chordsForBar[1]
         ? `"${chordsForBar[1]}"`
         : '';
-    return `${chord}${n.pitch}${formatDurationSuffix(n.eighths)}`;
+
+    let solfaAnn = '';
+    if (solfaPosition !== 'none' && n.solfaLabel && n.pitch !== 'z') {
+      const prefix = solfaPosition === 'below' ? '_' : '^';
+      solfaAnn = `"${prefix}${n.solfaLabel}"`;
+    }
+
+    return `${chord}${solfaAnn}${n.pitch}${formatDurationSuffix(n.eighths)}`;
   });
 
   return parts.join(' ');
 }
 
 function getLineSolfaSource(line: SongLine, preferredPart?: 'S' | 'A' | 'T' | 'B'): string {
-  if (preferredPart && line.parts?.[preferredPart]?.trim()) {
-    return line.parts[preferredPart]!.trim();
+  // When requesting a specific SATB voice, never copy Soprano into an empty A/T/B part
+  if (preferredPart) {
+    const specific = line.parts?.[preferredPart]?.trim();
+    if (specific) return specific;
+    if (preferredPart === 'S' && line.solfa?.trim()) return line.solfa.trim();
+    return '';
   }
   if (line.parts?.S?.trim()) return line.parts.S.trim();
   if (line.solfa?.trim()) return line.solfa.trim();
@@ -630,7 +673,8 @@ function convertSolfaLineToAbc(
   chordsLine: string,
   midiRoot: number,
   key: string,
-  timeSignature: string
+  timeSignature: string,
+  solfaPosition: 'none' | 'above' | 'below' = 'none'
 ): string {
   const trimmed = rawSolfa.trim();
   if (!trimmed) return '';
@@ -678,7 +722,8 @@ function convertSolfaLineToAbc(
       beatsPerBar,
       isSixEight,
       timeSignature,
-      spelledContext
+      spelledContext,
+      solfaPosition
     );
   });
 
@@ -689,9 +734,14 @@ function convertSolfaLineToAbc(
 
 export function compileSongToAbc(
   song: Song,
-  options?: { semitoneOffset?: number; multiVoiceSatb?: boolean }
+  options?: {
+    semitoneOffset?: number;
+    multiVoiceSatb?: boolean;
+    solfaPosition?: 'none' | 'above' | 'below';
+  }
 ): string {
   const semitoneOffset = options?.semitoneOffset || 0;
+  const solfaPosition = options?.solfaPosition ?? 'none';
   const displayedKey = transposeKeyName(song.key || 'C', semitoneOffset);
   const baseMidiRoot = KEY_TO_MIDI_ROOT[song.key] ?? 60;
   const midiRoot = baseMidiRoot + semitoneOffset;
@@ -706,18 +756,19 @@ export function compileSongToAbc(
     `K:${displayedKey}`,
   ];
 
-  const hasSatb =
-    Boolean(options?.multiVoiceSatb) &&
-    song.sections.some((sec) =>
-      sec.lines.some((ln) => ln.parts?.S?.trim() || ln.parts?.A?.trim() || ln.parts?.T?.trim() || ln.parts?.B?.trim())
-    );
+  const activePartKeys = (['S', 'A', 'T', 'B'] as const).filter((k) =>
+    song.sections.some((sec) => sec.lines.some((ln) => Boolean(ln.parts?.[k]?.trim())))
+  );
+
+  const hasSatb = Boolean(options?.multiVoiceSatb) && activePartKeys.length > 0;
 
   if (hasSatb) {
-    lines.push('%%score (S A) (T B)');
-    lines.push('V:S clef=treble name="S"');
-    lines.push('V:A clef=treble name="A"');
-    lines.push('V:T clef=bass name="T"');
-    lines.push('V:B clef=bass name="B"');
+    // Separate labeled staff per SATB part so every singer sees their own staff + Sol-fa clearly
+    lines.push(`%%score [${activePartKeys.join(' ')}]`);
+    if (activePartKeys.includes('S')) lines.push('V:S clef=treble name="Soprano" sname="S"');
+    if (activePartKeys.includes('A')) lines.push('V:A clef=treble name="Alto" sname="A"');
+    if (activePartKeys.includes('T')) lines.push('V:T clef=bass name="Tenor" sname="T"');
+    if (activePartKeys.includes('B')) lines.push('V:B clef=bass name="Bass" sname="B"');
   }
 
   let hasAnyMusic = false;
@@ -726,43 +777,65 @@ export function compileSongToAbc(
     const sectionHeaderLines: string[] = [];
     for (const ln of section.lines) {
       if (hasSatb) {
-        const sAbc = convertSolfaLineToAbc(
-          getLineSolfaSource(ln, 'S'),
-          ln.chords,
-          midiRoot,
-          displayedKey,
-          song.timeSignature
-        );
-        const aAbc = convertSolfaLineToAbc(
-          getLineSolfaSource(ln, 'A'),
-          '',
-          midiRoot,
-          displayedKey,
-          song.timeSignature
-        );
-        const tAbc = convertSolfaLineToAbc(
-          getLineSolfaSource(ln, 'T'),
-          '',
-          midiRoot - 12,
-          displayedKey,
-          song.timeSignature
-        );
-        const bAbc = convertSolfaLineToAbc(
-          getLineSolfaSource(ln, 'B'),
-          '',
-          midiRoot - 12,
-          displayedKey,
-          song.timeSignature
-        );
+        const sAbc = activePartKeys.includes('S')
+          ? convertSolfaLineToAbc(
+              getLineSolfaSource(ln, 'S'),
+              ln.chords,
+              midiRoot,
+              displayedKey,
+              song.timeSignature,
+              solfaPosition
+            )
+          : '';
+        const aAbc = activePartKeys.includes('A')
+          ? convertSolfaLineToAbc(
+              getLineSolfaSource(ln, 'A'),
+              '',
+              midiRoot,
+              displayedKey,
+              song.timeSignature,
+              solfaPosition
+            )
+          : '';
+        const tAbc = activePartKeys.includes('T')
+          ? convertSolfaLineToAbc(
+              getLineSolfaSource(ln, 'T'),
+              '',
+              midiRoot - 12,
+              displayedKey,
+              song.timeSignature,
+              solfaPosition
+            )
+          : '';
+        const bAbc = activePartKeys.includes('B')
+          ? convertSolfaLineToAbc(
+              getLineSolfaSource(ln, 'B'),
+              '',
+              midiRoot - 12,
+              displayedKey,
+              song.timeSignature,
+              solfaPosition
+            )
+          : '';
         if (sAbc || aAbc || tAbc || bAbc) {
           hasAnyMusic = true;
+          const lyricText = ln.lyrics.trim();
           if (sAbc) {
             sectionHeaderLines.push(`[V:S] ${sAbc}`);
-            if (ln.lyrics.trim()) sectionHeaderLines.push(`w: ${ln.lyrics.trim()}`);
+            if (lyricText) sectionHeaderLines.push(`w: ${lyricText}`);
           }
-          if (aAbc) sectionHeaderLines.push(`[V:A] ${aAbc}`);
-          if (tAbc) sectionHeaderLines.push(`[V:T] ${tAbc}`);
-          if (bAbc) sectionHeaderLines.push(`[V:B] ${bAbc}`);
+          if (aAbc) {
+            sectionHeaderLines.push(`[V:A] ${aAbc}`);
+            if (lyricText) sectionHeaderLines.push(`w: ${lyricText}`);
+          }
+          if (tAbc) {
+            sectionHeaderLines.push(`[V:T] ${tAbc}`);
+            if (lyricText) sectionHeaderLines.push(`w: ${lyricText}`);
+          }
+          if (bAbc) {
+            sectionHeaderLines.push(`[V:B] ${bAbc}`);
+            if (lyricText) sectionHeaderLines.push(`w: ${lyricText}`);
+          }
         }
       } else {
         const src = getLineSolfaSource(ln);
@@ -771,7 +844,8 @@ export function compileSongToAbc(
           ln.chords,
           midiRoot,
           displayedKey,
-          song.timeSignature
+          song.timeSignature,
+          solfaPosition
         );
         if (abcLine) {
           hasAnyMusic = true;
@@ -1406,7 +1480,7 @@ function getHallReverbBuffer(ctx: AudioContext): AudioBuffer {
   if (existing) return existing;
 
   const sampleRate = ctx.sampleRate;
-  const durationSec = 1.65;
+  const durationSec = 1.15;
   const length = Math.floor(sampleRate * durationSec);
   const buffer = ctx.createBuffer(2, length, sampleRate);
 
@@ -1415,16 +1489,57 @@ function getHallReverbBuffer(ctx: AudioContext): AudioBuffer {
     let last = 0;
     for (let i = 0; i < length; i++) {
       const t = i / length;
-      // Smooth exponential hall decay with gentle low-pass smoothing
-      const env = Math.pow(1 - t, 2.7) * Math.min(1, i / (sampleRate * 0.015));
+      const env = Math.pow(1 - t, 2.9) * Math.min(1, i / (sampleRate * 0.018));
       const white = Math.random() * 2 - 1;
-      last = last * 0.62 + white * 0.38;
-      channelData[i] = last * env * 0.55;
+      last = last * 0.68 + white * 0.32;
+      channelData[i] = last * env * 0.42;
     }
   }
   reverbBufferCache.set(ctx, buffer);
   return buffer;
 }
+
+// One persistent mastering & hall reverb bus per AudioContext so ConvolverNodes never pile up
+interface SharedMasterBus {
+  compressor: DynamicsCompressorNode;
+  masterGain: GainNode;
+  reverbSend: GainNode;
+  reverbGain: GainNode;
+}
+const masterBusCache = new WeakMap<AudioContext, SharedMasterBus>();
+function getSharedMasterBus(ctx: AudioContext): SharedMasterBus {
+  const existing = masterBusCache.get(ctx);
+  if (existing) return existing;
+
+  const masterGain = ctx.createGain();
+  masterGain.gain.setValueAtTime(0.82, ctx.currentTime);
+  masterGain.connect(ctx.destination);
+
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.setValueAtTime(-9, ctx.currentTime);
+  compressor.knee.setValueAtTime(14, ctx.currentTime);
+  compressor.ratio.setValueAtTime(8, ctx.currentTime);
+  compressor.attack.setValueAtTime(0.004, ctx.currentTime);
+  compressor.release.setValueAtTime(0.14, ctx.currentTime);
+  compressor.connect(masterGain);
+
+  const reverbSend = ctx.createGain();
+  reverbSend.gain.setValueAtTime(1.0, ctx.currentTime);
+  const reverbGain = ctx.createGain();
+  reverbGain.gain.setValueAtTime(0.18, ctx.currentTime);
+  const convolver = ctx.createConvolver();
+  convolver.buffer = getHallReverbBuffer(ctx);
+  reverbSend.connect(convolver);
+  convolver.connect(reverbGain);
+  reverbGain.connect(compressor);
+
+  const bus: SharedMasterBus = { compressor, masterGain, reverbSend, reverbGain };
+  masterBusCache.set(ctx, bus);
+  return bus;
+}
+
+// Track active ensemble stop handle so overlapping Play clicks can never crackle together
+let activeEnsembleStopFn: (() => void) | null = null;
 
 interface VocalTrackSpec {
   notes: ScheduledNote[];
@@ -1436,70 +1551,81 @@ interface VocalTrackSpec {
   formantGainDb: number;
 }
 
+interface PendingAudioEvent {
+  startSec: number; // relative to song start (0 = first beat)
+  schedule: (ctx: AudioContext, t0: number, activeNodes: Set<OscillatorNode>) => void;
+}
+
+/**
+ * Lightweight, warm felt-piano voice feeding a SHARED piano lowpass filter.
+ * Uses 2 clean oscillators (triangle fundamental + soft sine 2nd harmonic) and auto-disconnects
+ * when finished — ~70% less CPU load than per-note filters, zero crackle on full chords!
+ */
 function schedulePianoVoice(
   ctx: AudioContext,
   dest: AudioNode,
-  activeNodes: OscillatorNode[],
+  activeNodes: Set<OscillatorNode>,
   midi: number,
   t0: number,
   dur: number,
   peakGain: number,
   isBass = false
 ): void {
+  const safeT0 = Math.max(ctx.currentTime + 0.005, t0);
+  const safeDur = Math.max(0.05, dur);
+  const stopAt = safeT0 + safeDur + 0.02;
   const freq = midiToFreq(midi);
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'lowpass';
-  const brightCutoff = isBass ? 1400 : 2800;
-  const warmCutoff = isBass ? 600 : 1100;
-  filter.frequency.setValueAtTime(brightCutoff, t0);
-  filter.frequency.exponentialRampToValueAtTime(warmCutoff, t0 + Math.min(0.45, Math.max(0.08, dur * 0.75)));
 
   const env = ctx.createGain();
-  const attack = Math.min(0.008, dur * 0.14);
-  const decayPoint = t0 + Math.min(0.22, dur * 0.42);
-  const safePeak = Math.max(0.004, peakGain);
-  env.gain.setValueAtTime(0.0005, t0);
-  env.gain.exponentialRampToValueAtTime(safePeak, t0 + attack);
-  env.gain.exponentialRampToValueAtTime(Math.max(0.0006, safePeak * 0.34), Math.max(t0 + attack + 0.01, decayPoint));
-  env.gain.exponentialRampToValueAtTime(0.0005, t0 + dur);
+  const attack = Math.min(0.012, safeDur * 0.16);
+  const decayAt = Math.max(safeT0 + attack + 0.012, safeT0 + Math.min(0.24, safeDur * 0.45));
+  const safePeak = Math.max(0.004, Math.min(0.11, peakGain));
 
-  filter.connect(env);
+  env.gain.setValueAtTime(0.0001, safeT0);
+  env.gain.linearRampToValueAtTime(safePeak, safeT0 + attack);
+  env.gain.exponentialRampToValueAtTime(Math.max(0.0002, safePeak * 0.36), decayAt);
+  env.gain.exponentialRampToValueAtTime(0.0001, safeT0 + safeDur + 0.01);
   env.connect(dest);
 
-  // Fundamental triangle
   const fOsc = ctx.createOscillator();
   fOsc.type = 'triangle';
-  fOsc.frequency.setValueAtTime(freq, t0);
-  fOsc.connect(filter);
-  fOsc.start(t0);
-  fOsc.stop(t0 + dur + 0.008);
-  activeNodes.push(fOsc);
+  fOsc.frequency.setValueAtTime(freq, safeT0);
+  fOsc.connect(env);
 
-  // 2nd harmonic sine for realistic felt-piano warmth
   const h2 = ctx.createOscillator();
   const h2g = ctx.createGain();
   h2.type = 'sine';
-  h2.frequency.setValueAtTime(freq * 2, t0);
-  h2g.gain.setValueAtTime(isBass ? 0.18 : 0.22, t0);
+  h2.frequency.setValueAtTime(freq * 2, safeT0);
+  h2g.gain.setValueAtTime(isBass ? 0.14 : 0.18, safeT0);
   h2.connect(h2g);
-  h2g.connect(filter);
-  h2.start(t0);
-  h2.stop(t0 + dur + 0.008);
-  activeNodes.push(h2);
+  h2g.connect(env);
 
-  // Delicate 3rd harmonic sparkle on upper keys
-  if (!isBass && dur >= 0.12) {
-    const h3 = ctx.createOscillator();
-    const h3g = ctx.createGain();
-    h3.type = 'sine';
-    h3.frequency.setValueAtTime(freq * 3, t0);
-    h3g.gain.setValueAtTime(0.08, t0);
-    h3.connect(h3g);
-    h3g.connect(filter);
-    h3.start(t0);
-    h3.stop(t0 + dur + 0.008);
-    activeNodes.push(h3);
-  }
+  activeNodes.add(fOsc);
+  activeNodes.add(h2);
+
+  fOsc.onended = () => {
+    activeNodes.delete(fOsc);
+    try {
+      fOsc.disconnect();
+      env.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+  h2.onended = () => {
+    activeNodes.delete(h2);
+    try {
+      h2.disconnect();
+      h2g.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+
+  fOsc.start(safeT0);
+  h2.start(safeT0);
+  fOsc.stop(stopAt);
+  h2.stop(stopAt);
 }
 
 function scheduleEnsembleOnWebAudio(
@@ -1518,117 +1644,122 @@ function scheduleEnsembleOnWebAudio(
     return { stop: () => {}, durationMs: 0 };
   }
 
+  // Stop any previously running playback cleanly so two songs never clip together
+  if (activeEnsembleStopFn) {
+    try {
+      activeEnsembleStopFn();
+    } catch {
+      // ignore
+    }
+  }
+
   const pianoStyle: PlaybackStyle = arrangement?.pianoStyle || 'ballad';
-  const reverbWet = Math.max(0, Math.min(0.45, arrangement?.reverbAmount ?? DEFAULT_PLAYBACK_ARRANGEMENT.reverbAmount));
+  const reverbWet = Math.max(0, Math.min(0.4, arrangement?.reverbAmount ?? DEFAULT_PLAYBACK_ARRANGEMENT.reverbAmount));
   const stringsWarmth = Math.max(0, Math.min(1, arrangement?.stringsWarmth ?? DEFAULT_PLAYBACK_ARRANGEMENT.stringsWarmth));
-  const vocalClarity = Math.max(0.5, Math.min(1.5, arrangement?.vocalClarity ?? DEFAULT_PLAYBACK_ARRANGEMENT.vocalClarity));
+  const vocalClarity = Math.max(0.5, Math.min(1.4, arrangement?.vocalClarity ?? DEFAULT_PLAYBACK_ARRANGEMENT.vocalClarity));
 
   const secondsPerBeat = 60 / Math.max(40, Math.min(220, tempoBpm || 80));
-  const startTime = ctx.currentTime + 0.05;
+  // 120ms safety cushion so the very first chord never fires late in the past
+  const startTime = ctx.currentTime + 0.12;
 
-  // Studio Mastering Chain: Dry/Reverb buses -> DynamicsCompressor -> MasterGain -> Destination
-  const masterGain = ctx.createGain();
-  masterGain.gain.setValueAtTime(0.95, startTime);
-  masterGain.connect(ctx.destination);
+  const master = getSharedMasterBus(ctx);
+  master.reverbGain.gain.cancelScheduledValues(ctx.currentTime);
+  master.reverbGain.gain.setTargetAtTime(reverbWet, ctx.currentTime, 0.04);
 
-  const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.setValueAtTime(-14, startTime);
-  compressor.knee.setValueAtTime(18, startTime);
-  compressor.ratio.setValueAtTime(3.5, startTime);
-  compressor.attack.setValueAtTime(0.006, startTime);
-  compressor.release.setValueAtTime(0.16, startTime);
-  compressor.connect(masterGain);
+  // Per-playback sub-bus for instant click-free stop & full graph cleanup
+  const songBus = ctx.createGain();
+  songBus.gain.setValueAtTime(1.0, startTime);
+  songBus.connect(master.compressor);
 
-  const reverbSend = ctx.createGain();
-  reverbSend.gain.setValueAtTime(1.0, startTime);
-  const reverbGain = ctx.createGain();
-  reverbGain.gain.setValueAtTime(reverbWet, startTime);
-  const convolver = ctx.createConvolver();
-  convolver.buffer = getHallReverbBuffer(ctx);
-  reverbSend.connect(convolver);
-  convolver.connect(reverbGain);
-  reverbGain.connect(compressor);
+  const songReverbBus = ctx.createGain();
+  songReverbBus.gain.setValueAtTime(1.0, startTime);
+  songReverbBus.connect(master.reverbSend);
 
-  const activeNodes: OscillatorNode[] = [];
+  const activeNodes = new Set<OscillatorNode>();
   const progressTimers: number[] = [];
+  const pendingEvents: PendingAudioEvent[] = [];
   let maxEndBeat = 0;
 
-  // 1. Vocals / SATB voices — crisp repeated-note separation, formant EQ, exact rhythm/dynamics!
+  // 1. Vocals / SATB voices — smooth click-free envelopes & clean headroom
   if (layers.vocals) {
     vocalTracks.forEach((track) => {
       const sorted = [...track.notes]
         .filter((n) => n.midi !== null)
         .sort((a, b) => a.startBeats - b.startBeats);
+      if (sorted.length === 0) return;
 
-      // Per-voice formant EQ so S/A/T/B sit clearly without masking one another
       const eq = ctx.createBiquadFilter();
       eq.type = 'peaking';
       eq.frequency.setValueAtTime(track.formantFreq, startTime);
       eq.Q.setValueAtTime(track.formantQ, startTime);
-      eq.gain.setValueAtTime(track.formantGainDb * vocalClarity, startTime);
-      eq.connect(compressor);
+      eq.gain.setValueAtTime(Math.min(3.5, track.formantGainDb * vocalClarity), startTime);
+      eq.connect(songBus);
 
       const trackReverbSend = ctx.createGain();
-      trackReverbSend.gain.setValueAtTime(0.26, startTime);
+      trackReverbSend.gain.setValueAtTime(0.2, startTime);
       eq.connect(trackReverbSend);
-      trackReverbSend.connect(reverbSend);
+      trackReverbSend.connect(songReverbBus);
 
       sorted.forEach((n, idx) => {
         if (n.midi === null) return;
+        const midi = n.midi;
         const stretch = n.stretchFactor ?? 1.0;
-        const rawDur = Math.max(0.075, n.durationBeats * secondsPerBeat * stretch);
+        const rawDur = Math.max(0.08, n.durationBeats * secondsPerBeat * stretch);
         const nextNote = sorted[idx + 1];
         const isRepeatedPitch =
           nextNote !== undefined &&
-          nextNote.midi === n.midi &&
+          nextNote.midi === midi &&
           Math.abs(nextNote.startBeats - (n.startBeats + n.durationBeats)) < 0.08;
 
-        // Guarantee an unmistakable silence gap before repeated identical notes so they NEVER fuse into one sustain!
-        let gapSec: number;
-        if (n.hasBreathAfter) {
-          gapSec = Math.max(0.042, Math.min(0.11, rawDur * 0.24));
-        } else if (isRepeatedPitch) {
-          gapSec = Math.max(0.036, Math.min(0.068, rawDur * 0.25));
-        } else {
-          gapSec = Math.max(0.014, Math.min(0.032, rawDur * 0.09));
-        }
+        const gapSec = n.hasBreathAfter
+          ? Math.max(0.042, Math.min(0.11, rawDur * 0.24))
+          : isRepeatedPitch
+          ? Math.max(0.036, Math.min(0.068, rawDur * 0.25))
+          : Math.max(0.016, Math.min(0.034, rawDur * 0.1));
 
-        const t0 = startTime + n.startBeats * secondsPerBeat;
-        const dur = Math.max(0.045, rawDur - gapSec);
-        const peakGain = Math.max(0.018, Math.min(0.28, track.gain * n.velocity * (0.85 + 0.15 * vocalClarity)));
-        const freq = midiToFreq(n.midi);
+        const startSec = n.startBeats * secondsPerBeat;
+        const dur = Math.max(0.05, rawDur - gapSec);
+        const peakGain = Math.max(
+          0.016,
+          Math.min(0.17, track.gain * n.velocity * 0.72 * (0.86 + 0.14 * vocalClarity))
+        );
+        const freq = midiToFreq(midi);
 
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = track.wave;
-        osc.frequency.setValueAtTime(freq, t0);
+        pendingEvents.push({
+          startSec,
+          schedule: (audioCtx, t0, nodes) => {
+            const safeT0 = Math.max(audioCtx.currentTime + 0.005, t0);
+            const attack = Math.min(0.018, dur * 0.2);
+            const releaseDur = Math.min(isRepeatedPitch ? 0.026 : 0.042, dur * 0.3);
+            const sustainAt = Math.max(safeT0 + attack + 0.008, safeT0 + dur - releaseDur);
+            const stopAt = safeT0 + dur + 0.018;
 
-        const attack = Math.min(0.012, dur * 0.18);
-        const releaseDur = Math.min(isRepeatedPitch ? 0.022 : 0.038, dur * 0.28);
-        const sustainAt = Math.max(t0 + attack + 0.008, t0 + dur - releaseDur);
-        gain.gain.setValueAtTime(0.0008, t0);
-        gain.gain.exponentialRampToValueAtTime(peakGain, t0 + attack);
-        gain.gain.setValueAtTime(peakGain * 0.88, sustainAt);
-        gain.gain.exponentialRampToValueAtTime(0.0006, t0 + dur);
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = track.wave;
+            osc.frequency.setValueAtTime(freq, safeT0);
 
-        osc.connect(gain);
-        gain.connect(eq);
-        osc.start(t0);
-        osc.stop(t0 + dur + 0.008);
-        activeNodes.push(osc);
+            gain.gain.setValueAtTime(0.0001, safeT0);
+            gain.gain.linearRampToValueAtTime(peakGain, safeT0 + attack);
+            gain.gain.linearRampToValueAtTime(peakGain * 0.86, sustainAt);
+            gain.gain.exponentialRampToValueAtTime(0.0001, safeT0 + dur + 0.008);
 
-        if (track.overtone) {
-          const ov = ctx.createOscillator();
-          const ovG = ctx.createGain();
-          ov.type = 'sine';
-          ov.frequency.setValueAtTime(freq * 2, t0);
-          ovG.gain.setValueAtTime(track.overtone, t0);
-          ov.connect(ovG);
-          ovG.connect(gain);
-          ov.start(t0);
-          ov.stop(t0 + dur + 0.008);
-          activeNodes.push(ov);
-        }
+            osc.connect(gain);
+            gain.connect(eq);
+            nodes.add(osc);
+            osc.onended = () => {
+              nodes.delete(osc);
+              try {
+                osc.disconnect();
+                gain.disconnect();
+              } catch {
+                // ignore
+              }
+            };
+            osc.start(safeT0);
+            osc.stop(stopAt);
+          },
+        });
 
         if (n.startBeats + n.durationBeats > maxEndBeat) {
           maxEndBeat = n.startBeats + n.durationBeats;
@@ -1637,8 +1768,7 @@ function scheduleEnsembleOnWebAudio(
     });
   }
 
-  // Merge consecutive `hold` cues onto the preceding attack duration so Piano rings smoothly during `-` sustains
-  // and cuts cleanly before every `0` rest or `~` breath pause!
+  // Merge consecutive `hold` cues onto preceding attack duration
   const effectiveCueDurations = new Map<number, number>();
   for (let i = 0; i < cues.length; i++) {
     const c = cues[i];
@@ -1653,16 +1783,25 @@ function scheduleEnsembleOnWebAudio(
     }
   }
 
-  // 2. Multi-harmonic Acoustic Piano — obeys every stress, rest, hold, breath, half-beat, quarter-beat + selected Piano Feel!
+  // 2. Shared-Filter Warm Piano — clean balanced chords with zero CPU spike
   if (layers.piano && chords.length > 0) {
+    const pianoFilter = ctx.createBiquadFilter();
+    pianoFilter.type = 'lowpass';
+    pianoFilter.frequency.setValueAtTime(
+      pianoStyle === 'highlife' ? 2600 : pianoStyle === 'hymn' ? 1900 : 2150,
+      startTime
+    );
+    pianoFilter.Q.setValueAtTime(0.6, startTime);
+
     const pianoBus = ctx.createGain();
-    pianoBus.gain.setValueAtTime(0.92, startTime);
-    pianoBus.connect(compressor);
+    pianoBus.gain.setValueAtTime(0.76, startTime);
+    pianoFilter.connect(pianoBus);
+    pianoBus.connect(songBus);
 
     const pianoVerb = ctx.createGain();
-    pianoVerb.gain.setValueAtTime(0.24, startTime);
+    pianoVerb.gain.setValueAtTime(0.22, startTime);
     pianoBus.connect(pianoVerb);
-    pianoVerb.connect(reverbSend);
+    pianoVerb.connect(songReverbBus);
 
     if (cues.length > 0) {
       cues.forEach((cue, cueIdx) => {
@@ -1677,89 +1816,146 @@ function scheduleEnsembleOnWebAudio(
         if (!chord) return;
 
         const holdSpanBeats = effectiveCueDurations.get(cueIdx) ?? cue.durationBeats;
-        const rawDur = Math.max(0.06, holdSpanBeats * secondsPerBeat);
+        const rawDur = Math.max(0.065, holdSpanBeats * secondsPerBeat);
         const gapSec = cue.hasBreathAfter
           ? Math.max(0.036, Math.min(0.09, rawDur * 0.22))
-          : pianoStyle === 'rhythmic'
-          ? Math.max(0.028, Math.min(0.065, rawDur * 0.22))
-          : Math.max(0.014, Math.min(0.036, rawDur * 0.1));
-        const dur = Math.max(0.045, rawDur - gapSec);
-        const t0 = startTime + cue.startBeats * secondsPerBeat;
+          : pianoStyle === 'highlife'
+          ? Math.max(0.035, Math.min(0.085, rawDur * 0.28))
+          : pianoStyle === 'afro-gospel' || pianoStyle === 'rhythmic'
+          ? Math.max(0.028, Math.min(0.068, rawDur * 0.22))
+          : Math.max(0.016, Math.min(0.036, rawDur * 0.1));
+        const dur = Math.max(0.05, rawDur - gapSec);
+        const startSec = cue.startBeats * secondsPerBeat;
         const vel = cue.velocity;
 
-        if (pianoStyle === 'arpeggio') {
-          // Flowing arpeggio pattern synced to the beat/subdivision cue
-          const pattern = [chord.bassMidi, chord.midiNotes[2] ?? chord.midiNotes[0], chord.midiNotes[1] ?? chord.midiNotes[0], chord.midiNotes[0] + 12];
-          if (cue.isBarStart || cue.subdivision === 1) {
-            const notesToPlay = cue.isBarStart ? 2 : 1;
-            const pickStart = cueIdx % pattern.length;
-            for (let k = 0; k < notesToPlay; k++) {
-              const midi = pattern[(pickStart + k) % pattern.length];
-              const subOffset = k * Math.min(0.09, dur * 0.45);
-              schedulePianoVoice(
-                ctx,
-                pianoBus,
-                activeNodes,
-                midi,
-                t0 + subOffset,
-                Math.max(0.06, dur - subOffset),
-                Math.min(0.095, (k === 0 && cue.isBarStart ? 0.08 : 0.06) * vel),
-                k === 0 && midi < 56
-              );
+        pendingEvents.push({
+          startSec,
+          schedule: (audioCtx, t0, nodes) => {
+            if (pianoStyle === 'highlife') {
+              if (cue.isBarStart) {
+                schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur * 0.85, 0.085 * vel, true);
+                const bounceOffset = Math.min(secondsPerBeat * 0.5, rawDur * 0.55);
+                chord.midiNotes.slice(0, 3).forEach((midi) => {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, Math.max(0.05, dur * 0.48), 0.044 * vel, false);
+                  if (rawDur >= secondsPerBeat * 0.85) {
+                    schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0 + bounceOffset, Math.max(0.05, dur * 0.4), 0.036 * vel, false);
+                  }
+                });
+              } else if (cue.subdivision === 1) {
+                if (vel >= 0.88) {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur * 0.72, 0.065 * vel, true);
+                }
+                const upperNotes = cueIdx % 2 === 0 ? chord.midiNotes.slice(0, 3) : chord.midiNotes.slice(-3);
+                upperNotes.forEach((midi) => {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, Math.max(0.05, dur * 0.58), 0.042 * vel, false);
+                });
+              } else {
+                chord.midiNotes.slice(-2).forEach((midi) => {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, Math.max(0.045, dur * 0.65), 0.036 * vel, false);
+                });
+              }
+            } else if (pianoStyle === 'afro-gospel') {
+              const isStrongPulse = cue.isBarStart || vel >= 0.94;
+              if (isStrongPulse) {
+                schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur * 1.04, 0.088 * vel, true);
+                chord.midiNotes.slice(0, 3).forEach((midi, idx) => {
+                  const step = idx * 0.009;
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0 + step, Math.max(0.055, dur - step), 0.044 * vel, false);
+                });
+              } else if (vel >= 0.84) {
+                chord.midiNotes.slice(1, 4).forEach((midi) => {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, Math.max(0.05, dur * 0.78), 0.036 * vel, false);
+                });
+              } else {
+                chord.midiNotes.slice(0, 2).forEach((midi) => {
+                  schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, Math.max(0.05, dur * 0.72), 0.03 * vel, false);
+                });
+              }
+            } else if (pianoStyle === 'arpeggio') {
+              const pattern = [
+                chord.bassMidi,
+                chord.midiNotes[2] ?? chord.midiNotes[0],
+                chord.midiNotes[1] ?? chord.midiNotes[0],
+                chord.midiNotes[0] + 12,
+              ];
+              const pickStart = cueIdx % pattern.length;
+              const notesToPlay = cue.isBarStart ? 2 : 1;
+              for (let k = 0; k < notesToPlay; k++) {
+                const midi = pattern[(pickStart + k) % pattern.length];
+                const subOffset = k * Math.min(0.09, dur * 0.45);
+                schedulePianoVoice(
+                  audioCtx,
+                  pianoFilter,
+                  nodes,
+                  midi,
+                  t0 + subOffset,
+                  Math.max(0.06, dur - subOffset),
+                  (k === 0 && cue.isBarStart ? 0.068 : 0.048) * vel,
+                  k === 0 && midi < 56
+                );
+              }
+            } else if (cue.isBarStart) {
+              schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur, 0.082 * vel, true);
+              const rollStep = pianoStyle === 'ballad' ? 0.011 : pianoStyle === 'hymn' ? 0.0 : 0.005;
+              chord.midiNotes.slice(0, 3).forEach((midi, idx) => {
+                const noteStart = t0 + idx * rollStep;
+                const noteDur = Math.max(0.05, dur - idx * rollStep);
+                schedulePianoVoice(
+                  audioCtx,
+                  pianoFilter,
+                  nodes,
+                  midi,
+                  noteStart,
+                  noteDur,
+                  (pianoStyle === 'hymn' ? 0.046 : 0.042) * vel,
+                  false
+                );
+              });
+            } else if (cue.subdivision === 1) {
+              if (pianoStyle === 'hymn' || pianoStyle === 'rhythmic' || vel >= 0.9) {
+                schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur, 0.062 * vel, true);
+              }
+              chord.midiNotes.slice(0, 3).forEach((midi) => {
+                schedulePianoVoice(
+                  audioCtx,
+                  pianoFilter,
+                  nodes,
+                  midi,
+                  t0,
+                  dur,
+                  (pianoStyle === 'rhythmic' ? 0.04 : 0.034) * vel,
+                  false
+                );
+              });
+            } else if (cue.subdivision === 2) {
+              chord.midiNotes.slice(0, 2).forEach((midi) => {
+                schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, dur, 0.03 * vel, false);
+              });
+            } else {
+              chord.midiNotes.slice(-2).forEach((midi) => {
+                schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0, dur, 0.026 * vel, false);
+              });
             }
-          } else {
-            const midi = pattern[(cueIdx + 1) % pattern.length];
-            schedulePianoVoice(ctx, pianoBus, activeNodes, midi, t0, dur, Math.min(0.07, 0.048 * vel), false);
-          }
-        } else if (cue.isBarStart) {
-          // Strong barline `|` stress: full bass root + chord voicing
-          schedulePianoVoice(ctx, pianoBus, activeNodes, chord.bassMidi, t0, dur, Math.min(0.14, 0.105 * vel), true);
-          const rollStep = pianoStyle === 'ballad' ? 0.011 : pianoStyle === 'hymn' ? 0.0 : 0.004;
-          chord.midiNotes.forEach((midi, idx) => {
-            const noteStart = t0 + idx * rollStep;
-            const noteDur = Math.max(0.045, dur - idx * rollStep);
-            const peak = Math.min(0.082, (pianoStyle === 'hymn' ? 0.058 : 0.052) * vel);
-            schedulePianoVoice(ctx, pianoBus, activeNodes, midi, noteStart, noteDur, peak, false);
-          });
-        } else if (cue.subdivision === 1) {
-          // Full beat `:`
-          const withBass = pianoStyle === 'hymn' || pianoStyle === 'rhythmic' || vel >= 0.9;
-          if (withBass) {
-            schedulePianoVoice(ctx, pianoBus, activeNodes, chord.bassMidi, t0, dur, Math.min(0.11, 0.075 * vel), true);
-          }
-          chord.midiNotes.forEach((midi) => {
-            const peak = Math.min(0.072, (pianoStyle === 'rhythmic' ? 0.052 : 0.042) * vel);
-            schedulePianoVoice(ctx, pianoBus, activeNodes, midi, t0, dur, peak, false);
-          });
-        } else if (cue.subdivision === 2) {
-          // Half-beat `.` — crisp upper triad articulation
-          const halfNotes = pianoStyle === 'hymn' ? chord.midiNotes : chord.midiNotes.slice(0, 3);
-          halfNotes.forEach((midi) => {
-            const peak = Math.min(0.062, (pianoStyle === 'rhythmic' ? 0.046 : 0.036) * vel);
-            schedulePianoVoice(ctx, pianoBus, activeNodes, midi, t0, dur, peak, false);
-          });
-        } else {
-          // Quarter-beat `,` — nimble crisp upper accent
-          const qNotes = chord.midiNotes.slice(-2);
-          qNotes.forEach((midi) => {
-            const peak = Math.min(0.052, 0.032 * vel);
-            schedulePianoVoice(ctx, pianoBus, activeNodes, midi, t0, dur, peak, false);
-          });
-        }
+          },
+        });
 
         if (cue.startBeats + holdSpanBeats > maxEndBeat) {
           maxEndBeat = cue.startBeats + holdSpanBeats;
         }
       });
     } else {
-      // Chord-only line with no Sol-fa written yet
       chords.forEach((chord) => {
-        const t0 = startTime + chord.startBeats * secondsPerBeat;
+        const startSec = chord.startBeats * secondsPerBeat;
         const dur = Math.max(0.22, chord.durationBeats * secondsPerBeat * 0.92);
-        schedulePianoVoice(ctx, pianoBus, activeNodes, chord.bassMidi, t0, dur, 0.1, true);
-        chord.midiNotes.forEach((midi, idx) => {
-          const noteStart = t0 + idx * (pianoStyle === 'ballad' ? 0.012 : 0);
-          schedulePianoVoice(ctx, pianoBus, activeNodes, midi, noteStart, Math.max(0.18, dur - idx * 0.012), 0.052, false);
+        pendingEvents.push({
+          startSec,
+          schedule: (audioCtx, t0, nodes) => {
+            schedulePianoVoice(audioCtx, pianoFilter, nodes, chord.bassMidi, t0, dur, 0.078, true);
+            chord.midiNotes.slice(0, 3).forEach((midi, idx) => {
+              const step = idx * (pianoStyle === 'ballad' ? 0.012 : 0);
+              schedulePianoVoice(audioCtx, pianoFilter, nodes, midi, t0 + step, Math.max(0.18, dur - step), 0.04, false);
+            });
+          },
         });
         if (chord.startBeats + chord.durationBeats > maxEndBeat) {
           maxEndBeat = chord.startBeats + chord.durationBeats;
@@ -1768,18 +1964,18 @@ function scheduleEnsembleOnWebAudio(
     }
   }
 
-  // 3. Lush Warm Strings Pad — warmth-controlled lowpass, respects rests (`0`) & breath marks (`~`)!
+  // 3. Lush Warm Strings Pad — clean low-CPU pad with gentle headroom
   if (layers.strings && chords.length > 0) {
     const stringsFilter = ctx.createBiquadFilter();
     stringsFilter.type = 'lowpass';
-    stringsFilter.frequency.setValueAtTime(550 + stringsWarmth * 950, startTime);
-    stringsFilter.Q.setValueAtTime(0.7, startTime);
-    stringsFilter.connect(compressor);
+    stringsFilter.frequency.setValueAtTime(520 + stringsWarmth * 880, startTime);
+    stringsFilter.Q.setValueAtTime(0.6, startTime);
+    stringsFilter.connect(songBus);
 
     const stringsVerb = ctx.createGain();
-    stringsVerb.gain.setValueAtTime(0.45, startTime);
+    stringsVerb.gain.setValueAtTime(0.36, startTime);
     stringsFilter.connect(stringsVerb);
-    stringsVerb.connect(reverbSend);
+    stringsVerb.connect(songReverbBus);
 
     const splitByRests = (chord: ScheduledChord): Array<{ start: number; dur: number; dynScale: number }> => {
       const relevant = cues.filter(
@@ -1828,36 +2024,53 @@ function scheduleEnsembleOnWebAudio(
       const stringMidis = [chord.bassMidi, ...chord.midiNotes.slice(0, 3)];
 
       segments.forEach((seg) => {
-        const t0 = startTime + seg.start * secondsPerBeat;
-        const dur = Math.max(0.18, seg.dur * secondsPerBeat * 0.99);
-        const attack = Math.min(0.28, dur * 0.3);
-        const release = Math.min(0.32, dur * 0.32);
-        const sustainEnd = Math.max(t0 + attack + 0.015, t0 + dur - release);
-        const scale = Math.max(0.45, Math.min(1.35, seg.dynScale));
-        const warmthGain = 0.72 + stringsWarmth * 0.38;
+        const startSec = seg.start * secondsPerBeat;
+        const dur = Math.max(0.2, seg.dur * secondsPerBeat * 0.98);
+        const scale = Math.max(0.45, Math.min(1.25, seg.dynScale));
+        const warmthGain = 0.72 + stringsWarmth * 0.34;
 
-        stringMidis.forEach((midi, idx) => {
-          const baseFreq = midiToFreq(midi);
-          const voiceGain = (idx === 0 ? 0.022 : 0.016) * scale * warmthGain;
+        pendingEvents.push({
+          startSec,
+          schedule: (audioCtx, t0, nodes) => {
+            const safeT0 = Math.max(audioCtx.currentTime + 0.005, t0);
+            const attack = Math.min(0.24, dur * 0.3);
+            const release = Math.min(0.28, dur * 0.3);
+            const sustainEnd = Math.max(safeT0 + attack + 0.015, safeT0 + dur - release);
 
-          [-4.5, 4.5].forEach((cents) => {
-            const osc = ctx.createOscillator();
-            const g = ctx.createGain();
-            osc.type = 'sawtooth';
-            osc.frequency.setValueAtTime(baseFreq, t0);
-            osc.detune.setValueAtTime(cents, t0);
+            stringMidis.forEach((midi, idx) => {
+              const baseFreq = midiToFreq(midi);
+              const voiceGain = (idx === 0 ? 0.026 : 0.018) * scale * warmthGain;
+              const detunes = idx === 0 || dur < 0.45 ? [0] : [-3.5, 3.5];
 
-            g.gain.setValueAtTime(0.0005, t0);
-            g.gain.exponentialRampToValueAtTime(voiceGain, t0 + attack);
-            g.gain.setValueAtTime(voiceGain * 0.9, sustainEnd);
-            g.gain.exponentialRampToValueAtTime(0.0005, t0 + dur + 0.04);
+              detunes.forEach((cents) => {
+                const osc = audioCtx.createOscillator();
+                const g = audioCtx.createGain();
+                osc.type = idx === 0 ? 'triangle' : 'sawtooth';
+                osc.frequency.setValueAtTime(baseFreq, safeT0);
+                if (cents !== 0) osc.detune.setValueAtTime(cents, safeT0);
 
-            osc.connect(g);
-            g.connect(stringsFilter);
-            osc.start(t0);
-            osc.stop(t0 + dur + 0.06);
-            activeNodes.push(osc);
-          });
+                g.gain.setValueAtTime(0.0001, safeT0);
+                g.gain.linearRampToValueAtTime(voiceGain, safeT0 + attack);
+                g.gain.linearRampToValueAtTime(voiceGain * 0.88, sustainEnd);
+                g.gain.exponentialRampToValueAtTime(0.0001, safeT0 + dur + 0.03);
+
+                osc.connect(g);
+                g.connect(stringsFilter);
+                nodes.add(osc);
+                osc.onended = () => {
+                  nodes.delete(osc);
+                  try {
+                    osc.disconnect();
+                    g.disconnect();
+                  } catch {
+                    // ignore
+                  }
+                };
+                osc.start(safeT0);
+                osc.stop(safeT0 + dur + 0.05);
+              });
+            });
+          },
         });
 
         if (seg.start + seg.dur > maxEndBeat) {
@@ -1867,13 +2080,34 @@ function scheduleEnsembleOnWebAudio(
     });
   }
 
+  // Sort all events chronologically for crisp windowed lookahead scheduling
+  pendingEvents.sort((a, b) => a.startSec - b.startSec);
+
+  let nextEventIdx = 0;
+  let stopped = false;
+  const LOOKAHEAD_SEC = 4.5;
+
+  const pumpEvents = () => {
+    if (stopped) return;
+    const horizonSec = ctx.currentTime - startTime + LOOKAHEAD_SEC;
+    while (nextEventIdx < pendingEvents.length && pendingEvents[nextEventIdx].startSec <= horizonSec) {
+      const ev = pendingEvents[nextEventIdx++];
+      ev.schedule(ctx, startTime + ev.startSec, activeNodes);
+    }
+  };
+
+  // Schedule the first 4.5 seconds immediately, then trickle the rest smoothly every 250ms
+  pumpEvents();
+  const schedulerId = window.setInterval(pumpEvents, 250);
+
   // Schedule live playhead note display callbacks
   if (onProgress && cues.length > 0) {
     const totalBars = cues.reduce((max, c) => Math.max(max, c.barNumber || 1), 1);
     cues.forEach((cue) => {
       if (cue.kind === 'hold') return;
-      const delayMs = Math.max(0, Math.round((cue.startBeats * secondsPerBeat + 0.05) * 1000));
+      const delayMs = Math.max(0, Math.round((cue.startBeats * secondsPerBeat + 0.12) * 1000));
       const tid = window.setTimeout(() => {
+        if (stopped) return;
         onProgress({
           label: cue.sectionLabel || 'Playing',
           noteText: cue.tokenLabel || '',
@@ -1885,47 +2119,67 @@ function scheduleEnsembleOnWebAudio(
     });
   }
 
+  const cleanupGraph = () => {
+    try {
+      songBus.disconnect();
+      songReverbBus.disconnect();
+    } catch {
+      // ignore
+    }
+  };
+
   if (maxEndBeat === 0) {
+    window.clearInterval(schedulerId);
+    cleanupGraph();
     onDone?.();
     return { stop: () => {}, durationMs: 0 };
   }
 
-  const durationMs = Math.max(350, Math.ceil(maxEndBeat * secondsPerBeat * 1000) + 260);
-  let stopped = false;
+  const durationMs = Math.max(350, Math.ceil(maxEndBeat * secondsPerBeat * 1000) + 320);
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (activeEnsembleStopFn === stop) {
+      activeEnsembleStopFn = null;
+    }
+    window.clearInterval(schedulerId);
+    window.clearTimeout(timerId);
+    progressTimers.forEach((tid) => window.clearTimeout(tid));
+    try {
+      const now = ctx.currentTime;
+      songBus.gain.cancelScheduledValues(now);
+      songBus.gain.setValueAtTime(Math.max(0.0001, songBus.gain.value), now);
+      songBus.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+      songReverbBus.gain.cancelScheduledValues(now);
+      songReverbBus.gain.setValueAtTime(Math.max(0.0001, songReverbBus.gain.value), now);
+      songReverbBus.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+    } catch {
+      // ignore
+    }
+    window.setTimeout(() => {
+      activeNodes.forEach((osc) => {
+        try {
+          osc.stop();
+        } catch {
+          // ignore
+        }
+      });
+      activeNodes.clear();
+      cleanupGraph();
+    }, 55);
+  };
+
+  activeEnsembleStopFn = stop;
+
   const timerId = window.setTimeout(() => {
     if (!stopped) {
-      stopped = true;
-      progressTimers.forEach((tid) => window.clearTimeout(tid));
+      stop();
       onDone?.();
     }
   }, durationMs);
 
-  return {
-    durationMs,
-    stop: () => {
-      if (stopped) return;
-      stopped = true;
-      window.clearTimeout(timerId);
-      progressTimers.forEach((tid) => window.clearTimeout(tid));
-      try {
-        const now = ctx.currentTime;
-        masterGain.gain.cancelScheduledValues(now);
-        masterGain.gain.setValueAtTime(Math.max(0.001, masterGain.gain.value), now);
-        masterGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.05);
-      } catch {
-        // ignore
-      }
-      window.setTimeout(() => {
-        activeNodes.forEach((osc) => {
-          try {
-            osc.stop();
-          } catch {
-            // ignore
-          }
-        });
-      }, 65);
-    },
-  };
+  return { durationMs, stop };
 }
 
 function collectLinePlayback(

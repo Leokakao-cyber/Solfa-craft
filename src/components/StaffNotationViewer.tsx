@@ -112,17 +112,20 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
           responsive: 'resize',
           add_classes: true,
           visualTranspose: transpose,
-          staffwidth: compact ? 640 : 760,
-          scale: compact ? 0.92 : 1.0,
-          paddingtop: 10,
-          paddingbottom: 10,
-          paddingleft: 8,
-          paddingright: 8,
+          staffwidth: compact ? 680 : 820,
+          scale: compact ? 1.0 : 1.12,
+          paddingtop: 16,
+          paddingbottom: 16,
+          paddingleft: 12,
+          paddingright: 12,
           format: {
-            titlefont: 'Fraunces 18 bold',
-            composerfont: 'Plus Jakarta Sans 11',
-            vocalfont: 'Plus Jakarta Sans 11',
-            gchordfont: 'IBM Plex Mono 11 bold',
+            titlefont: 'Fraunces 22 bold',
+            composerfont: 'Plus Jakarta Sans 13',
+            vocalfont: 'Plus Jakarta Sans 13',
+            annotationfont: 'IBM Plex Mono 13 bold',
+            gchordfont: 'IBM Plex Mono 13 bold',
+            partsfont: 'Fraunces 15 bold',
+            voicefont: 'Plus Jakarta Sans 13 bold',
           },
         });
         visualObjRef.current = rendered?.[0] ?? null;
@@ -299,10 +302,10 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
                       type="button"
                       onClick={() => setLayer(item.key)}
                       aria-pressed={enabled}
-                      className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`px-3 py-1.5 text-sm font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
                         enabled
                           ? 'border-blue-700 bg-blue-50 text-blue-800'
-                          : 'border-stone-200 bg-white text-stone-400 hover:text-stone-700'
+                          : 'border-stone-300 bg-white text-stone-600 hover:text-[#141416]'
                       }`}
                     >
                       {item.label}
@@ -315,13 +318,13 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
             <button
               type="button"
               onClick={() => playKeyReferenceChord(displayKey)}
-              className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap cursor-pointer"
+              className="text-sm font-medium text-blue-700 hover:underline whitespace-nowrap cursor-pointer"
               title="Hear tonic chord for this key"
             >
               Doh is {displayKey}
             </button>
             {transpose !== 0 && (
-              <span className="text-xs text-stone-500 tabular-nums whitespace-nowrap">
+              <span className="text-sm text-stone-700 tabular-nums whitespace-nowrap">
                 ({transpose > 0 ? `+${transpose}` : transpose})
               </span>
             )}
@@ -329,34 +332,34 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
 
           {onTransposeChange && (
             <div className="flex items-center gap-1.5">
-              <span className="text-xs text-stone-500 mr-1 whitespace-nowrap">Transpose</span>
+              <span className="text-sm text-stone-700 mr-1 whitespace-nowrap">Transpose</span>
               <button
                 type="button"
                 aria-label="Transpose down one semitone"
                 onClick={() => handleTranspose(Math.max(-12, transpose - 1))}
-                className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 transition-colors cursor-pointer"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-md border border-stone-300 bg-white text-stone-800 hover:bg-stone-50 transition-colors cursor-pointer"
               >
-                <Minus className="w-3.5 h-3.5" />
+                <Minus className="w-4 h-4" />
               </button>
-              <span className="w-8 text-center text-xs font-mono tabular-nums text-stone-800">
+              <span className="w-9 text-center text-sm font-mono font-medium tabular-nums text-[#141416]">
                 {transpose > 0 ? `+${transpose}` : transpose}
               </span>
               <button
                 type="button"
                 aria-label="Transpose up one semitone"
                 onClick={() => handleTranspose(Math.min(12, transpose + 1))}
-                className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 transition-colors cursor-pointer"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-md border border-stone-300 bg-white text-stone-800 hover:bg-stone-50 transition-colors cursor-pointer"
               >
-                <Plus className="w-3.5 h-3.5" />
+                <Plus className="w-4 h-4" />
               </button>
               {transpose !== 0 && (
                 <button
                   type="button"
                   aria-label="Reset transposition"
                   onClick={() => handleTranspose(0)}
-                  className="ml-1 w-8 h-8 inline-flex items-center justify-center rounded-md text-stone-500 hover:text-stone-900 hover:bg-stone-100 transition-colors cursor-pointer"
+                  className="ml-1 w-9 h-9 inline-flex items-center justify-center rounded-md text-stone-700 hover:text-[#141416] hover:bg-stone-100 transition-colors cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-4 h-4" />
                 </button>
               )}
             </div>
@@ -366,13 +369,13 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
 
       {liveProgress && isPlaying && (
         <div
-          className="flex items-center justify-between gap-3 rounded-md border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs text-blue-950 no-print"
+          className="flex items-center justify-between gap-3 rounded-md border border-blue-200 bg-blue-50/70 px-3.5 py-2 text-sm text-blue-950 no-print"
           aria-live="polite"
         >
           <div className="flex items-center gap-2">
             <span className="inline-block w-2 h-2 rounded-full bg-blue-600 animate-pulse" aria-hidden="true" />
             <span className="font-medium">{liveProgress.label}</span>
-            <span className="text-blue-700/80 tabular-nums">
+            <span className="text-blue-800 tabular-nums">
               Bar {liveProgress.barNumber} / {liveProgress.totalBars}
             </span>
           </div>
@@ -381,7 +384,7 @@ export const StaffNotationViewer = memo(function StaffNotationViewer({
       )}
 
       {audioError && (
-        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 no-print">
+        <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-3.5 py-2.5 no-print">
           {audioError}
         </p>
       )}

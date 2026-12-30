@@ -238,6 +238,75 @@ const TEXT_AND_MEDIA_FALLBACK_CHAIN: FallbackModelSpec[] = [
   { model: 'gemini-helium', thinkingLevel: 'low', label: 'Gemini Helium' },
 ];
 
+// Stronger musical-reasoning chain for audio melody, pitch, harmony, and Sol-fa transcription
+const VOICE_PITCH_MODEL_CHAIN: FallbackModelSpec[] = [
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low', label: 'Gemini 4 Hydrogen (Pitch & Harmony)' },
+  { model: 'gemini-helium', thinkingLevel: 'low', label: 'Gemini Helium (Pitch & Harmony)' },
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', label: 'Gemini 3.5 Flash Lite' },
+];
+
+const SERVER_KEY_ROOT: Record<string, { pc: number; minor: boolean }> = {
+  C: { pc: 0, minor: false }, Db: { pc: 1, minor: false }, 'C#': { pc: 1, minor: false },
+  D: { pc: 2, minor: false }, Eb: { pc: 3, minor: false }, 'D#': { pc: 3, minor: false },
+  E: { pc: 4, minor: false }, F: { pc: 5, minor: false }, Gb: { pc: 6, minor: false },
+  'F#': { pc: 6, minor: false }, G: { pc: 7, minor: false }, Ab: { pc: 8, minor: false },
+  'G#': { pc: 8, minor: false }, A: { pc: 9, minor: false }, Bb: { pc: 10, minor: false },
+  'A#': { pc: 10, minor: false }, B: { pc: 11, minor: false },
+  Cm: { pc: 0, minor: true }, 'C#m': { pc: 1, minor: true }, Dbm: { pc: 1, minor: true },
+  Dm: { pc: 2, minor: true }, Ebm: { pc: 3, minor: true }, Em: { pc: 4, minor: true },
+  Fm: { pc: 5, minor: true }, 'F#m': { pc: 6, minor: true }, Gm: { pc: 7, minor: true },
+  'G#m': { pc: 8, minor: true }, Am: { pc: 9, minor: true }, Bbm: { pc: 10, minor: true },
+  Bm: { pc: 11, minor: true },
+};
+const SERVER_PITCH_PC: Record<string, number> = {
+  c: 0, 'c#': 1, db: 1, d: 2, 'd#': 3, eb: 3, e: 4, f: 5, 'f#': 6, gb: 6,
+  g: 7, 'g#': 8, ab: 8, a: 9, 'a#': 10, bb: 10, b: 11,
+};
+const SERVER_SOLFA_MAJ = ['d', 'de', 'r', 're', 'm', 'f', 'fe', 's', 'se', 'l', 'ta', 't'];
+const SERVER_SOLFA_MIN = ['d', 'ra', 'r', 'ma', 'm', 'f', 'ba', 's', 'la', 'l', 'ta', 't'];
+const SERVER_SPELLED_MAP: Record<string, string> = {
+  do: 'd', doh: 'd', ray: 'r', mi: 'm', fa: 'f', fah: 'f', so: 's', soh: 's', sol: 's', lah: 'l', ti: 't', si: 't',
+};
+
+function serverSanitizeSolfa(raw: unknown, key: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const info = SERVER_KEY_ROOT[key] || { pc: 0, minor: false };
+  const table = info.minor ? SERVER_SOLFA_MIN : SERVER_SOLFA_MAJ;
+  const hasLetterPitchContext = /\b[ABCEG]([#b♯♭]?[0-9]?)\b|\b[DF][#b♯♭0-9]+\b/.test(raw);
+  return raw
+    .split(/(\s+|\||:|~)/)
+    .map((piece) => {
+      if (!piece || /^(\s+|\|+|:+|\|:|:\||~)$/.test(piece)) return piece;
+      return piece
+        .split(/(\.)/)
+        .map((tok) => {
+          if (!tok || tok === '.' || tok === '-' || tok === '0') return tok;
+          const m = tok.replace(/♯/g, '#').replace(/♭/g, 'b').match(/^([A-Za-z#b0-9]+)([',]*)$/);
+          if (!m) return tok;
+          const core = m[1];
+          const oct = m[2] || '';
+          const lower = core.toLowerCase();
+          if (SERVER_SPELLED_MAP[lower]) return `${SERVER_SPELLED_MAP[lower]}${oct}`;
+          if (
+            /^[ABCEG]$/.test(core) ||
+            (hasLetterPitchContext && /^[DF]$/.test(core)) ||
+            /^[A-Ga-g][#b][0-9]?$/.test(core) ||
+            /^[A-Ga-g][0-9]$/.test(core)
+          ) {
+            const nameOnly = lower.replace(/[0-9]/g, '');
+            const pc = SERVER_PITCH_PC[nameOnly];
+            if (pc !== undefined) return `${table[(pc - info.pc + 12) % 12]}${oct}`;
+          }
+          if (/^(d|de|ra|r|re|ma|m|f|fe|ba|s|se|la|l|le|ta|t)$/.test(lower)) return `${lower}${oct}`;
+          return tok;
+        })
+        .join('');
+    })
+    .join('')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 // Tracks temporary 429 quota / 503 overload cooldowns per model so we never keep hammering
 // a model whose Free Tier daily quota is already exhausted.
 const modelCooldownUntil = new Map<string, number>();
@@ -427,9 +496,9 @@ const SONG_OBJECT_SCHEMA = {
     title: { type: 'string', description: 'Concise, natural song title.' },
     composer: { type: 'string', description: 'Composer or songwriter name if known, else Original Draft.' },
     key: { type: 'string', description: 'Musical key signature, e.g. C, G, F, D, Eb, Am, Em.' },
-    timeSignature: { type: 'string', description: 'Time signature such as 4/4, 3/4, 6/8, or 2/4.' },
+    timeSignature: { type: 'string', description: 'Time signature such as 4/4, 3/4, 6/8, 12/8, 9/8, 2/4, 2/2, 5/4, or 7/8.' },
     tempo: { type: 'integer', description: 'Tempo in BPM (typically 55 to 160).' },
-    style: { type: 'string', description: 'Musical genre/style, e.g. Hymn, Gospel, Ballad, Folk, Pop, Choir (SATB).' },
+    style: { type: 'string', description: 'Musical genre/style, e.g. Nigerian Gospel, Highlife, Afro-Praise, Afrobeat, Juju, Alujo, Makossa, Hymn, Gospel, Ballad, Folk, Pop, Choir (SATB).' },
     mood: { type: 'string', description: 'Brief mood descriptor (e.g. Reflective, Uplifting).' },
     purpose: {
       type: 'string',
@@ -508,11 +577,12 @@ const SONG_OBJECT_SCHEMA = {
 const SYSTEM_MUSIC_ENGINE = `You are a master choral arranger, lyric editor, Tonic Sol-fa transcriber, and sheet music engraver.
 Your job is to listen to recordings, read song sheet images, or refine typed lyrics with genuine musical wisdom:
 1. Punctuation & Poetic Wisdom: Apply accurate, natural punctuation (commas at breath pauses, periods at resolved cadences, semicolons for connected thoughts, exclamation or question marks for vocal inflection, em-dashes for holds or turns) so lyrics read smoothly and match how a singer naturally breathes and phrases.
-2. Tonic Sol-fa Accuracy: Use authentic Curwen/Tonic Sol-fa notation with proper rhythm punctuation:
-   - Scale degrees: d r m f s l t
-   - Upper octave: d' r' m' ; Lower octave: s, l, t,
-   - Chromatics when needed: de, re, fe, se, le, ta, ma
-   - Barlines: | (and final ||), Beat colons: : , Half-beat dot: . , Quarter-beat comma: , , Sustained note: - , Rest: 0 or blank
+2. Strict Tonic Sol-fa Accuracy (PURE Curwen ONLY — NEVER write C, D, E, F, G, A, B letter note names inside solfa!):
+   - Diatonic scale degrees: d r m f s l t (upper octave d' r' m' ; lower octave s, l, t,)
+   - Full chromatic & minor degrees — use whenever sung: de (#d), ra (b r), re (#r), ma (b m), fe (#f), ba (b s), se (#s), la (b l), le (#l), ta (b t)
+   - NEVER write chord symbols (like C, Dm, G7, Am) or pitch letter names (like C4, D, E, G) inside the solfa or parts.{S,A,T,B} fields! Put chords ONLY inside the chords field.
+   - Repeated syllables MUST remain separate notes: if a singer sings "Hal-le-lu-jah" on the same note, write "d : d : d : d" (NOT "d - - -").
+   - Barlines: | (and final ||), Beat colons: : , Half-beat dot: . , Quarter-beat comma: , , Sustained note: - , Rest: 0
    - If the song purpose is choir-satb, duet-trio, or hymn, populate lines[].parts (S, A, T, and B) with comfortable singable harmony parts!
 3. ABC Notation Validity (Strict):
    - Always start with:
@@ -553,8 +623,17 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
   }
 
   try {
-    const { audioBase64, mimeType, mode, preferredKey, timeSignature, style, lyricsHint, purpose } =
-      req.body ?? {};
+    const {
+      audioBase64,
+      mimeType,
+      mode,
+      preferredKey,
+      timeSignature,
+      style,
+      lyricsHint,
+      purpose,
+      pitchFingerprint,
+    } = req.body ?? {};
 
     if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length < 32) {
       res.status(400).json({ error: 'Please record or upload a valid audio clip first.' });
@@ -579,68 +658,138 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
     const captureMode: 'sing' | 'speak' | 'hum' =
       mode === 'speak' || mode === 'hum' ? mode : 'sing';
 
+    const fpBlock =
+      pitchFingerprint && typeof pitchFingerprint === 'object'
+        ? [
+            'MEASURED ACOUSTIC PITCH & TIMING FINGERPRINT (measured directly from the audio waveform via YIN pitch detection — cross-check and balance this with what you hear!):',
+            `- Estimated Key: ${pitchFingerprint.detectedKey || 'unknown'} (${pitchFingerprint.mode || 'Major'}, ${pitchFingerprint.keyConfidencePct || 0}% match)`,
+            `- Estimated Tempo: ~${pitchFingerprint.tempoBpm || 80} BPM`,
+            `- Tuning Accuracy: ${pitchFingerprint.tuningAccuracyPct || 0}% on pitch (avg ±${pitchFingerprint.avgCentsOffset || 0}¢)`,
+            pitchFingerprint.chromaticNotes?.length
+              ? `- Chromatic/Minor Sol-fa detected in audio: ${pitchFingerprint.chromaticNotes.join(', ')}`
+              : '',
+            pitchFingerprint.noteSequence
+              ? `- Timed note contour (start:solfa(duration)): ${String(pitchFingerprint.noteSequence).slice(0, 1400)}`
+              : '',
+            'Use this real waveform contour to lock in the TRUE key, timing, repeated syllables (e.g. "Hal-le-lu-jah" = d : d : d : d), and chromatic/minor notes (de, ra, re, ma, fe, ba, se, la, le, ta). Balance any brief vocal slide cleanly without inventing random notes.',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+
     const userPrompt = [
       `Capture mode: ${
         captureMode === 'hum'
-          ? 'Melody humming/singing without lyrics — transcribe the melodic contour accurately into Tonic Sol-fa and Staff Notation (ABC), using neutral syllable placeholders like "La" or "Mm" only if helpful.'
+          ? 'Melody humming/singing without lyrics — transcribe the exact melodic contour into PURE Tonic Sol-fa (never letter notes!) and Staff Notation (ABC).'
           : captureMode === 'speak'
-          ? 'Spoken lyrics/poem — transcribe accurately verbatim into rawTranscript, apply natural poetic punctuation, infer a fitting singable melody and chord progression, and write both Tonic Sol-fa and Staff Notation (ABC).'
-          : 'Sung vocal melody and lyrics — listen closely to pitch movement, phrasing, breaths, and cadence. Put the exact words heard into rawTranscript, then punctuate properly and write matching Tonic Sol-fa and Staff Notation (ABC).'
+          ? 'Spoken lyrics/poem — transcribe accurately verbatim into rawTranscript, apply natural poetic punctuation, infer a fitting singable melody and chord progression, and write PURE Tonic Sol-fa and Staff Notation (ABC).'
+          : 'Sung vocal melody and lyrics — listen closely to EVERY syllable, pitch step, repeated note, chromatic/minor inflection, breath pause, and cadence. Put the exact words heard into rawTranscript, align every lyric syllable 1-to-1 with its true sung Tonic Sol-fa note, balance harmony/chords accurately, and write matching Staff Notation (ABC).'
       }`,
+      fpBlock,
+      'CRITICAL PURE SOL-FA RULE: Never write C, D, E, F, G, A, B letter notes inside ANY solfa or parts field. Use ONLY Curwen Tonic Sol-fa (d, de, ra, r, re, ma, m, f, fe, ba, s, se, la, l, le, ta, t with octave marks \' , and rhythm marks | : . , - 0). Keep repeated syllables on the same pitch as separate notes (e.g. d : d : d : d). Put chords ONLY inside the chords field.',
       purpose === 'choir-satb'
         ? 'Purpose is Choir (SATB): include harmonious S, A, T, and B Tonic Sol-fa parts inside every line\'s parts object.'
         : '',
       lyricsHint ? `Songwriter hint/notes:\n${String(lyricsHint).slice(0, 1200)}` : '',
-      preferredKey && preferredKey !== 'Auto' ? `Target Key: ${preferredKey}` : 'Key: Choose the most natural key for this melody.',
+      preferredKey && preferredKey !== 'Auto' ? `Target Key: ${preferredKey}` : 'Key: Choose the true Major or Minor key matching the singing.',
       timeSignature && timeSignature !== 'Auto'
         ? `Target Time Signature: ${timeSignature}`
-        : 'Time Signature: Choose the natural meter (e.g. 4/4, 3/4, or 6/8).',
+        : 'Time Signature: Choose the natural meter (including Nigerian compound meters like 6/8, 12/8, 9/8, 2/2, 7/8, or 4/4, 3/4).',
       style ? `Musical Style: ${style}` : '',
       'If the recording is silent or has no clear words/notes, do not invent lyrics — report that clearly in rawTranscript and phrasingNotes.',
-      'Return strictly matching JSON with rawTranscript, song, and phrasingNotes (3-5 brief bullet notes explaining punctuation, breaths, rests, and cadences).',
+      'Return strictly matching JSON with rawTranscript, song, pitchCheck (keyFeedback, tuningNote), and phrasingNotes (3-5 brief bullet notes explaining key, timing, chromatic/minor notes, breaths, and syllable alignment).',
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    // Run with automatic failover (gemini-3.5-flash-lite -> gemini-4-hydrogen -> gemini-helium)
-    const { interaction, usedLabel, usedFallback } = await createInteractionWithFallback({
-      system_instruction: SYSTEM_MUSIC_ENGINE,
-      input: [
-        {
-          type: 'audio',
-          data: cleanBase64,
-          mime_type: cleanMime,
-        },
-        {
-          type: 'text',
-          text: userPrompt,
-        },
-      ],
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            rawTranscript: { type: 'string' },
-            phrasingNotes: { type: 'array', items: { type: 'string' } },
-            song: SONG_OBJECT_SCHEMA,
+    // Use higher-accuracy musical-reasoning models first for audio pitch & Sol-fa transcription
+    const { interaction, usedLabel, usedFallback } = await createInteractionWithFallback(
+      {
+        system_instruction: SYSTEM_MUSIC_ENGINE,
+        input: [
+          {
+            type: 'audio',
+            data: cleanBase64,
+            mime_type: cleanMime,
           },
-          required: ['rawTranscript', 'phrasingNotes', 'song'],
+          {
+            type: 'text',
+            text: userPrompt,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              rawTranscript: { type: 'string' },
+              phrasingNotes: { type: 'array', items: { type: 'string' } },
+              pitchCheck: {
+                type: 'object',
+                properties: {
+                  detectedKey: { type: 'string' },
+                  mode: { type: 'string', enum: ['Major', 'Minor'] },
+                  keyFeedback: { type: 'string' },
+                  harmonyNotes: { type: 'string' },
+                },
+                required: ['detectedKey', 'mode', 'keyFeedback'],
+              },
+              song: SONG_OBJECT_SCHEMA,
+            },
+            required: ['rawTranscript', 'phrasingNotes', 'song'],
+          },
         },
+        store: false,
       },
-      store: false,
-    });
+      VOICE_PITCH_MODEL_CHAIN
+    );
 
     const parsed = parseJsonResponse<{
       rawTranscript: string;
       phrasingNotes: string[];
+      pitchCheck?: { detectedKey?: string; mode?: 'Major' | 'Minor'; keyFeedback?: string; harmonyNotes?: string };
       song: Record<string, unknown>;
     }>(interaction.output_text, 'analyzing the voice recording');
 
+    // Guarantee EVERY Sol-fa line & SATB part returned by online AI is pure Curwen Sol-fa (no stray C/D/E letters!)
+    const songObj = parsed.song as {
+      key?: string;
+      sections?: Array<{
+        lines?: Array<{
+          solfa?: string;
+          parts?: { S?: string; A?: string; T?: string; B?: string; inst?: string };
+        }>;
+      }>;
+    };
+    const songKey = typeof songObj?.key === 'string' && songObj.key.trim() ? songObj.key.trim() : 'C';
+    if (Array.isArray(songObj?.sections)) {
+      for (const sec of songObj.sections) {
+        if (!Array.isArray(sec?.lines)) continue;
+        for (const ln of sec.lines) {
+          if (typeof ln.solfa === 'string') ln.solfa = serverSanitizeSolfa(ln.solfa, songKey);
+          if (ln.parts && typeof ln.parts === 'object') {
+            if (typeof ln.parts.S === 'string') ln.parts.S = serverSanitizeSolfa(ln.parts.S, songKey);
+            if (typeof ln.parts.A === 'string') ln.parts.A = serverSanitizeSolfa(ln.parts.A, songKey);
+            if (typeof ln.parts.T === 'string') ln.parts.T = serverSanitizeSolfa(ln.parts.T, songKey);
+            if (typeof ln.parts.B === 'string') ln.parts.B = serverSanitizeSolfa(ln.parts.B, songKey);
+          }
+        }
+      }
+    }
+
+    const extraNotes = Array.isArray(parsed.phrasingNotes) ? [...parsed.phrasingNotes] : [];
+    if (parsed.pitchCheck?.keyFeedback && !extraNotes.includes(parsed.pitchCheck.keyFeedback)) {
+      extraNotes.unshift(parsed.pitchCheck.keyFeedback);
+    }
+    if (parsed.pitchCheck?.harmonyNotes) {
+      extraNotes.push(parsed.pitchCheck.harmonyNotes);
+    }
+
     res.json({
       rawTranscript: parsed.rawTranscript || '',
-      phrasingNotes: Array.isArray(parsed.phrasingNotes) ? parsed.phrasingNotes : [],
+      phrasingNotes: extraNotes,
+      pitchCheck: parsed.pitchCheck,
       song: parsed.song,
       engineUsed: usedLabel,
       usedFallback,
@@ -1116,7 +1265,7 @@ app.post('/api/songs/arrange-playback', async (req: Request, res: Response) => {
       `   - "~" = natural vocal breath pause at commas/semicolons/line ends`,
       `   - Dynamics: use pp, p, mp, mf, (f) (never bare "f" because bare "f" is the note Fa!), cresc., dim., rit.`,
       `3. Keep all lyrics intact and well-punctuated. Add tasteful chords in the song's key above every bar where chords are empty or sparse so Piano and Strings accompany cleanly.`,
-      `4. Choose the best studio arrangement settings: pianoStyle ("ballad", "rhythmic", "arpeggio", or "hymn"), reverbAmount (0.10 to 0.30), stringsWarmth (0.45 to 0.90), and vocalClarity (0.75 to 1.0).`,
+      `4. Choose the best studio arrangement settings: pianoStyle ("ballad", "rhythmic", "highlife", "afro-gospel", "arpeggio", or "hymn"), reverbAmount (0.10 to 0.30), stringsWarmth (0.45 to 0.90), and vocalClarity (0.75 to 1.0).`,
       `Current Song JSON:\n${JSON.stringify(song).slice(0, 18000)}`,
     ].join('\n');
 
@@ -1135,7 +1284,7 @@ app.post('/api/songs/arrange-playback', async (req: Request, res: Response) => {
               properties: {
                 pianoStyle: {
                   type: 'string',
-                  enum: ['ballad', 'rhythmic', 'arpeggio', 'hymn'],
+                  enum: ['ballad', 'rhythmic', 'highlife', 'afro-gospel', 'arpeggio', 'hymn'],
                 },
                 reverbAmount: { type: 'number' },
                 stringsWarmth: { type: 'number' },
@@ -1158,7 +1307,7 @@ app.post('/api/songs/arrange-playback', async (req: Request, res: Response) => {
     const parsed = parseJsonResponse<{
       song: Record<string, unknown>;
       arrangement: {
-        pianoStyle: 'ballad' | 'rhythmic' | 'arpeggio' | 'hymn';
+        pianoStyle: 'ballad' | 'rhythmic' | 'highlife' | 'afro-gospel' | 'arpeggio' | 'hymn';
         reverbAmount: number;
         stringsWarmth: number;
         vocalClarity: number;

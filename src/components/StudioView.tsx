@@ -8,15 +8,12 @@ import {
   Save,
   Code2,
   Check,
-  ClipboardCheck,
-  Users,
   ArrowUp,
   ArrowDown,
   Minus,
   Undo2,
   Play,
   Square,
-  Sparkles,
 } from 'lucide-react';
 import type {
   NotationDisplayMode,
@@ -33,6 +30,7 @@ import {
   MUSICAL_KEYS,
   SONG_STYLES,
   TIME_SIGNATURES,
+  TIME_SIGNATURE_LABELS,
   createId,
   hydrateSong,
   transposeKeyName,
@@ -62,6 +60,7 @@ import {
 import { StaffNotationViewer } from './StaffNotationViewer';
 import { SolfaPalette } from './SolfaPalette';
 import { WorkCheckerPanel } from './WorkCheckerPanel';
+import type { StudioMenuActions, StudioMenuSnapshot } from './AppDrawer';
 
 const SECTION_KINDS: SectionKind[] = [
   'Intro',
@@ -80,6 +79,7 @@ interface StudioViewProps {
   onTransposeChange: (next: number) => void;
   onUpdateSong: (next: Song) => void;
   onOpenNewScriptWizard: () => void;
+  onRegisterMenu?: (snapshot: StudioMenuSnapshot, actions: StudioMenuActions) => void;
 }
 
 type ActiveTarget =
@@ -92,14 +92,18 @@ export function StudioView({
   transpose,
   onTransposeChange,
   onUpdateSong,
-  onOpenNewScriptWizard,
+  onOpenNewScriptWizard: _onOpenNewScriptWizard,
+  onRegisterMenu,
 }: StudioViewProps) {
-  // Default cleanly to Write (Sol-fa) with Staff Notation living cleanly in Staff Preview!
+  // Default cleanly to Write (Sol-fa) with secondary controls tucked inside the Hamburger menu
   const [displayMode, setDisplayMode] = useState<NotationDisplayMode>('solfa');
+  const [solfaPosition, setSolfaPosition] = useState<'above' | 'below'>('above');
   const [isEditingScore, setIsEditingScore] = useState(true);
+  const [showSolfaPad, setShowSolfaPad] = useState(false);
+  const [showSongSettings, setShowSongSettings] = useState(false);
   const [showChecker, setShowChecker] = useState(false);
   const [showAbcEditor, setShowAbcEditor] = useState(false);
-  const [useMultiVoiceStaff, setUseMultiVoiceStaff] = useState(false);
+  const [useMultiVoiceStaff, setUseMultiVoiceStaff] = useState(true);
   const [autoSyncStaff, setAutoSyncStaff] = useState(true);
   const [refinePrompt, setRefinePrompt] = useState('');
   const [showRefineDrawer, setShowRefineDrawer] = useState(false);
@@ -285,12 +289,14 @@ export function StudioView({
   }, [purposeMeta.usesMultiParts, song.sections]);
 
   // Compile live ABC from deferred song state so keystrokes stay instantaneous while Staff Preview stays synced
+  // In Dual View, merge Sol-fa directly above or below each note on the staff; SATB always shows all 4 labeled staves!
   const liveCompiledAbc = useMemo(() => {
     return compileSongToAbc(deferredSong, {
       semitoneOffset: 0,
       multiVoiceSatb: useMultiVoiceStaff && showSatbRows,
+      solfaPosition: displayMode === 'dual' ? solfaPosition : 'none',
     });
-  }, [deferredSong, useMultiVoiceStaff, showSatbRows]);
+  }, [deferredSong, useMultiVoiceStaff, showSatbRows, displayMode, solfaPosition]);
 
   const activeAbc = autoSyncStaff ? liveCompiledAbc : song.abc;
 
@@ -734,29 +740,119 @@ export function StudioView({
     }
   };
 
+  const menuActionsRef = useRef<StudioMenuActions | null>(null);
+  const latestMenuHandlersRef = useRef({
+    setDisplayMode,
+    setSolfaPosition,
+    toggleEditingScore: () => setIsEditingScore((prev) => !prev),
+    toggleSolfaPad: () => setShowSolfaPad((prev) => !prev),
+    toggleSongSettings: () => setShowSongSettings((prev) => !prev),
+    toggleChecker: () => setShowChecker((prev) => !prev),
+    toggleRefineDrawer: () => setShowRefineDrawer((prev) => !prev),
+    enableSatbMode,
+    undo: handleUndo,
+    arrangePlayback: handleArrangePlayback,
+    toggleLayer: toggleEnsembleLayer,
+    setPianoStyle: handlePianoStyleChange,
+    addSection,
+  });
+
+  latestMenuHandlersRef.current = {
+    setDisplayMode,
+    setSolfaPosition,
+    toggleEditingScore: () => setIsEditingScore((prev) => !prev),
+    toggleSolfaPad: () => setShowSolfaPad((prev) => !prev),
+    toggleSongSettings: () => setShowSongSettings((prev) => !prev),
+    toggleChecker: () => setShowChecker((prev) => !prev),
+    toggleRefineDrawer: () => setShowRefineDrawer((prev) => !prev),
+    enableSatbMode,
+    undo: handleUndo,
+    arrangePlayback: handleArrangePlayback,
+    toggleLayer: toggleEnsembleLayer,
+    setPianoStyle: handlePianoStyleChange,
+    addSection,
+  };
+
+  if (!menuActionsRef.current) {
+    menuActionsRef.current = {
+      setDisplayMode: (mode) => latestMenuHandlersRef.current.setDisplayMode(mode),
+      setSolfaPosition: (pos) => latestMenuHandlersRef.current.setSolfaPosition(pos),
+      toggleEditingScore: () => latestMenuHandlersRef.current.toggleEditingScore(),
+      toggleSolfaPad: () => latestMenuHandlersRef.current.toggleSolfaPad(),
+      toggleSongSettings: () => latestMenuHandlersRef.current.toggleSongSettings(),
+      toggleChecker: () => latestMenuHandlersRef.current.toggleChecker(),
+      toggleRefineDrawer: () => latestMenuHandlersRef.current.toggleRefineDrawer(),
+      enableSatbMode: () => latestMenuHandlersRef.current.enableSatbMode(),
+      undo: () => latestMenuHandlersRef.current.undo(),
+      arrangePlayback: () => latestMenuHandlersRef.current.arrangePlayback(),
+      toggleLayer: (key) => latestMenuHandlersRef.current.toggleLayer(key),
+      setPianoStyle: (style) => latestMenuHandlersRef.current.setPianoStyle(style),
+      addSection: (kind) => latestMenuHandlersRef.current.addSection(kind),
+    };
+  }
+
+  useEffect(() => {
+    if (!onRegisterMenu || !menuActionsRef.current) return;
+    onRegisterMenu(
+      {
+        displayMode,
+        solfaPosition,
+        isEditingScore,
+        showSolfaPad,
+        showSongSettings,
+        showChecker,
+        showRefineDrawer,
+        showSatbRows,
+        issueCount: issues.length,
+        undoCount: undoStack.length,
+        isArranging,
+        isRefining,
+        ensembleLayers,
+        pianoStyle: activeArrangement.pianoStyle,
+      },
+      menuActionsRef.current
+    );
+  }, [
+    onRegisterMenu,
+    displayMode,
+    solfaPosition,
+    isEditingScore,
+    showSolfaPad,
+    showSongSettings,
+    showChecker,
+    showRefineDrawer,
+    showSatbRows,
+    issues.length,
+    undoStack.length,
+    isArranging,
+    isRefining,
+    ensembleLayers,
+    activeArrangement.pianoStyle,
+  ]);
+
   const activePartsList: Array<'S' | 'A' | 'T' | 'B'> =
     song.purpose === 'duet-trio' ? ['S', 'A', 'B'] : ['S', 'A', 'T', 'B'];
 
   return (
     <div className="space-y-4">
-      {/* Calm, Uncluttered Mode & Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 no-print">
+      {/* Calm Minimal Mode & Playback Bar */}
+      <div className="flex items-center justify-between gap-3 no-print">
         <div className="flex items-center gap-1 p-1 rounded-lg bg-stone-200/70">
           {(
             [
-              { id: 'solfa', label: 'Write (Sol-fa)' },
-              { id: 'staff', label: 'Staff Preview' },
-              { id: 'dual', label: 'Dual View' },
+              { id: 'solfa', label: 'Write' },
+              { id: 'staff', label: 'Staff' },
+              { id: 'dual', label: 'Dual' },
             ] as const
           ).map((mode) => (
             <button
               key={mode.id}
               type="button"
               onClick={() => setDisplayMode(mode.id)}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-4 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 displayMode === mode.id
                   ? 'bg-white text-[#141416] shadow-xs'
-                  : 'text-stone-600 hover:text-[#141416]'
+                  : 'text-stone-700 hover:text-[#141416]'
               }`}
             >
               {mode.label}
@@ -764,133 +860,48 @@ export function StudioView({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white p-1">
+        <div className="flex items-center gap-2 shrink-0">
+          {undoStack.length > 0 && (
+            <button
+              type="button"
+              onClick={handleUndo}
+              aria-label="Undo last change"
+              title="Undo last change"
+              className="w-8 h-8 inline-flex items-center justify-center rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 transition-colors cursor-pointer"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          {(playingSectionId !== null || playingLineId !== null) && !isPlayingScript ? (
+            <button
+              type="button"
+              onClick={stopAllPlayback}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              Stop
+            </button>
+          ) : (
             <button
               type="button"
               onClick={handleTogglePlayScript}
               disabled={!hasAnyLayerOn && !isPlayingScript}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
                 isPlayingScript
                   ? 'bg-red-600 text-white hover:bg-red-700'
                   : 'bg-[#141416] text-white hover:bg-[#27272A]'
               }`}
-              title={
-                isPlayingScript
-                  ? 'Stop playback'
-                  : 'Play the whole song together (Vocals/SATB + Piano + Strings)'
-              }
+              title={isPlayingScript ? 'Stop playback' : 'Play the whole song'}
             >
               {isPlayingScript ? (
                 <Square className="w-3 h-3 fill-current" />
               ) : (
                 <Play className="w-3 h-3 fill-current" />
               )}
-              {isPlayingScript ? 'Stop' : 'Play All'}
-            </button>
-            {(
-              [
-                { key: 'vocals', label: 'Vocals' },
-                { key: 'piano', label: 'Piano' },
-                { key: 'strings', label: 'Strings' },
-              ] as const
-            ).map((item) => {
-              const active = ensembleLayers[item.key];
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => toggleEnsembleLayer(item.key)}
-                  aria-pressed={active}
-                  title={`${active ? 'Mute' : 'Include'} ${item.label} during playback`}
-                  className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    active
-                      ? 'bg-blue-50 text-blue-800'
-                      : 'text-stone-400 hover:text-stone-700'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-            <span className="w-px h-4 bg-stone-200 mx-0.5" aria-hidden="true" />
-            <select
-              aria-label="Piano feel"
-              value={activeArrangement.pianoStyle}
-              onChange={(e) => handlePianoStyleChange(e.target.value as PlaybackStyle)}
-              title="Choose piano accompaniment feel"
-              className="bg-transparent text-[11px] font-medium text-stone-700 px-1.5 py-1 rounded hover:bg-stone-50 focus:outline-none cursor-pointer"
-            >
-              <option value="ballad">Ballad</option>
-              <option value="rhythmic">Rhythmic</option>
-              <option value="arpeggio">Arpeggio</option>
-              <option value="hymn">Hymn</option>
-            </select>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleArrangePlayback}
-            disabled={isArranging || isRefining}
-            title="Use AI to clarify every note, add tasteful chords, and tune the sound mix"
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            {isArranging ? 'Arranging...' : 'AI Arrange'}
-          </button>
-
-          {(playingSectionId !== null || playingLineId !== null) && !isPlayingScript && (
-            <button
-              type="button"
-              onClick={stopAllPlayback}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Square className="w-3 h-3 fill-current" />
-              Stop
+              {isPlayingScript ? 'Stop' : 'Play'}
             </button>
           )}
-
-          {undoStack.length > 0 && (
-            <button
-              type="button"
-              onClick={handleUndo}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-800 hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Undo last change"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-              Undo
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setShowChecker((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              showChecker
-                ? 'border-[#141416] bg-[#141416] text-white'
-                : 'border-stone-200 bg-white text-stone-800 hover:bg-stone-50'
-            }`}
-          >
-            <ClipboardCheck className="w-3.5 h-3.5" />
-            Check{issues.length > 0 ? ` (${issues.length})` : ''}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowRefineDrawer((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Wand2 className="w-3.5 h-3.5" />
-            Polish
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenNewScriptWizard}
-            className="px-3.5 py-2 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-800 hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            New Script
-          </button>
         </div>
       </div>
 
@@ -929,13 +940,13 @@ export function StudioView({
       {showRefineDrawer && (
         <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 space-y-3 no-print">
           <div className="flex items-start justify-between gap-4">
-            <p className="text-xs text-stone-700">
+            <p className="text-sm text-stone-800">
               Refines punctuation, pauses, Sol-fa barlines, SATB harmony, and chords while keeping your words intact.
             </p>
             <button
               type="button"
               onClick={() => setShowRefineDrawer(false)}
-              className="text-xs text-stone-500 hover:text-stone-900 cursor-pointer shrink-0"
+              className="text-sm font-medium text-stone-700 hover:text-[#141416] cursor-pointer shrink-0"
             >
               Close
             </button>
@@ -977,15 +988,15 @@ export function StudioView({
           <button
             type="button"
             onClick={() => setChangesSummary([])}
-            className="text-xs text-emerald-800 hover:underline cursor-pointer shrink-0"
+            className="text-sm font-medium text-emerald-900 hover:underline cursor-pointer shrink-0"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Sol-fa Pad stays cleanly right here when writing */}
-      {(displayMode === 'solfa' || displayMode === 'dual') && isEditingScore && (
+      {/* Sol-fa Pad toggled from Menu */}
+      {showSolfaPad && (displayMode === 'solfa' || displayMode === 'dual') && isEditingScore && (
         <SolfaPalette
           currentKey={displayedKey}
           instruments={song.instruments || []}
@@ -1008,13 +1019,13 @@ export function StudioView({
                 className="w-full font-display text-3xl md:text-4xl font-semibold tracking-tight text-[#141416] bg-transparent border-0 p-0 focus:outline-none focus:ring-0"
                 placeholder="Untitled Script"
               />
-              <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-stone-500">
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-stone-700">
                 <input
                   type="text"
                   aria-label="Composer name"
                   value={song.composer}
                   onChange={(e) => patchSong({ composer: e.target.value })}
-                  className="bg-transparent border-0 p-0 text-xs text-stone-600 focus:outline-none focus:text-[#141416] w-auto min-w-[80px] max-w-[180px]"
+                  className="bg-transparent border-0 p-0 text-sm text-stone-800 focus:outline-none focus:text-[#141416] w-auto min-w-[90px] max-w-[200px]"
                   placeholder="Composer"
                 />
                 <span aria-hidden="true">·</span>
@@ -1023,13 +1034,13 @@ export function StudioView({
                 <button
                   type="button"
                   onClick={() => playKeyReferenceChord(displayedKey)}
-                  className="tabular-nums font-medium text-blue-700 hover:underline cursor-pointer"
+                  className="tabular-nums font-semibold text-blue-700 hover:underline cursor-pointer"
                   title="Hear key chord"
                 >
                   Doh is {displayedKey}
                 </button>
                 <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{song.timeSignature}</span>
+                <span className="tabular-nums font-medium">{song.timeSignature}</span>
                 <span aria-hidden="true">·</span>
                 <span className="tabular-nums">{song.tempo} BPM</span>
                 <span aria-hidden="true">·</span>
@@ -1037,46 +1048,22 @@ export function StudioView({
                 {savedNotice && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                      <Save className="w-3 h-3" />
+                    <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                      <Save className="w-3.5 h-3.5" />
                       Saved
                     </span>
                   </>
                 )}
               </div>
             </div>
-
-            <div className="flex flex-wrap items-center gap-2 no-print">
-              {!showSatbRows && (
-                <button
-                  type="button"
-                  onClick={enableSatbMode}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Users className="w-3.5 h-3.5 text-blue-700" />
-                  SATB Mode
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setIsEditingScore((prev) => !prev)}
-                className={`px-3.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isEditingScore
-                    ? 'border-[#141416] bg-[#141416] text-white'
-                    : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
-                }`}
-              >
-                {isEditingScore ? 'Preview Clean' : 'Edit Lines'}
-              </button>
-            </div>
           </div>
 
-          {/* Inline Key/Time/Tempo/Instrument Controls */}
-          {isEditingScore && (displayMode === 'solfa' || displayMode === 'dual') && (
+          {/* Inline Key/Time/Tempo/Instrument Controls — toggled from Menu */}
+          {showSongSettings && isEditingScore && (displayMode === 'solfa' || displayMode === 'dual') && (
             <div className="space-y-3 pt-2 no-print">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-stone-500">Doh is (Key)</span>
+                  <span className="text-sm font-medium text-stone-700">Doh is (Key)</span>
                   <select
                     value={song.key}
                     onChange={(e) => {
@@ -1085,7 +1072,7 @@ export function StudioView({
                       onTransposeChange(0);
                       playKeyReferenceChord(nextKey);
                     }}
-                    className="w-full rounded-md border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
                     {MUSICAL_KEYS.map((k) => (
                       <option key={k} value={k}>
@@ -1096,22 +1083,22 @@ export function StudioView({
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-stone-500">Time Signature</span>
+                  <span className="text-sm font-medium text-stone-700">Time Signature</span>
                   <select
                     value={song.timeSignature}
                     onChange={(e) => patchSong({ timeSignature: e.target.value })}
-                    className="w-full rounded-md border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
                     {TIME_SIGNATURES.map((ts) => (
                       <option key={ts} value={ts}>
-                        {ts}
+                        {TIME_SIGNATURE_LABELS[ts] || ts}
                       </option>
                     ))}
                   </select>
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-stone-500">
+                  <span className="text-sm font-medium text-stone-700">
                     Tempo ({getTempoMarking(song.tempo).split(' ')[0]})
                   </span>
                   <input
@@ -1120,16 +1107,16 @@ export function StudioView({
                     max={220}
                     value={song.tempo}
                     onChange={(e) => patchSong({ tempo: Number(e.target.value) || 80 })}
-                    className="w-full rounded-md border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-sm tabular-nums text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-sm tabular-nums text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[11px] text-stone-500">Style</span>
+                  <span className="text-sm font-medium text-stone-700">Style</span>
                   <select
                     value={song.style}
                     onChange={(e) => patchSong({ style: e.target.value })}
-                    className="w-full rounded-md border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
                     {SONG_STYLES.map((st) => (
                       <option key={st} value={st}>
@@ -1140,7 +1127,7 @@ export function StudioView({
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 {ALL_INSTRUMENTS.map((inst) => {
                   const selected = (song.instruments || []).includes(inst);
                   return (
@@ -1148,10 +1135,10 @@ export function StudioView({
                       key={inst}
                       type="button"
                       onClick={() => toggleInstrumentTag(inst)}
-                      className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors cursor-pointer ${
+                      className={`px-3 py-1.5 text-sm font-medium rounded border transition-colors cursor-pointer ${
                         selected
                           ? 'border-blue-700 bg-blue-700 text-white'
-                          : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50'
+                          : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
                       }`}
                     >
                       {inst}
@@ -1166,41 +1153,65 @@ export function StudioView({
         {/* Staff Preview Section — Live Compiled from Tonic Sol-fa! */}
         {(displayMode === 'staff' || displayMode === 'dual') && (
           <section className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-3">
-                <h2 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
-                  Staff Preview
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="text-sm font-semibold text-stone-800">
+                  {displayMode === 'dual' ? 'Staff with Sol-fa' : 'Staff Preview'}
                 </h2>
                 {autoSyncStaff && (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
-                    <Check className="w-3 h-3" />
-                    Synced with your Sol-fa
+                  <span className="inline-flex items-center gap-1 text-sm text-emerald-700 font-medium">
+                    <Check className="w-4 h-4" />
+                    Synced
                   </span>
                 )}
               </div>
 
               <div className="flex flex-wrap items-center gap-3 no-print">
+                {displayMode === 'dual' && (
+                  <div className="flex items-center gap-1 p-0.5 rounded-lg bg-stone-200/70">
+                    {(
+                      [
+                        { id: 'above', label: 'Sol-fa Above' },
+                        { id: 'below', label: 'Sol-fa Below' },
+                      ] as const
+                    ).map((pos) => (
+                      <button
+                        key={pos.id}
+                        type="button"
+                        onClick={() => setSolfaPosition(pos.id)}
+                        className={`px-3 py-1 text-sm font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                          solfaPosition === pos.id
+                            ? 'bg-white text-[#141416] shadow-xs'
+                            : 'text-stone-700 hover:text-[#141416]'
+                        }`}
+                      >
+                        {pos.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {showSatbRows && (
                   <button
                     type="button"
                     onClick={() => setUseMultiVoiceStaff((prev) => !prev)}
-                    className="text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                    className="text-sm font-semibold text-blue-700 hover:underline cursor-pointer"
                   >
-                    {useMultiVoiceStaff ? 'Show Melody Only' : 'Show 4-Part SATB Staves'}
+                    {useMultiVoiceStaff ? 'Show Melody Only' : 'Show All SATB Staves'}
                   </button>
                 )}
 
                 <button
                   type="button"
                   onClick={() => setShowAbcEditor((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 text-xs text-stone-500 hover:text-[#141416] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 text-sm text-stone-700 hover:text-[#141416] transition-colors cursor-pointer"
                 >
-                  <Code2 className="w-3.5 h-3.5" />
+                  <Code2 className="w-4 h-4" />
                   {showAbcEditor ? 'Hide ABC' : 'ABC Source'}
                   {showAbcEditor ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
+                    <ChevronUp className="w-4 h-4" />
                   ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
+                    <ChevronDown className="w-4 h-4" />
                   )}
                 </button>
               </div>
@@ -1316,7 +1327,7 @@ export function StudioView({
                               ? `Stop ${section.label}`
                               : `Play ${section.label}`
                           }
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 no-print ${
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 no-print ${
                             playingSectionId === section.id
                               ? 'border-red-600 bg-red-600 text-white hover:bg-red-700'
                               : 'border-stone-200 bg-white text-blue-700 hover:bg-blue-50'
@@ -1370,7 +1381,7 @@ export function StudioView({
                             type="button"
                             onClick={() => removeSection(section.id)}
                             aria-label={`Remove ${section.label}`}
-                            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-stone-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                            className="w-8 h-8 inline-flex items-center justify-center rounded-md text-stone-600 hover:text-red-700 hover:bg-red-50 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1405,11 +1416,11 @@ export function StudioView({
                               <>
                                 {/* Per-line reorder, bar trim/add, and delete controls */}
                                 <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-stone-200/70">
-                                  <span className="text-[11px] font-medium text-stone-500 tabular-nums">
+                                  <span className="text-sm font-medium text-stone-700 tabular-nums">
                                     Line {lineNum} · {barCount} {barCount === 1 ? 'bar' : 'bars'}
                                   </span>
 
-                                  <div className="flex flex-wrap items-center gap-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <button
                                       type="button"
                                       disabled={!primarySolfa.trim()}
@@ -1424,26 +1435,26 @@ export function StudioView({
                                           ? `Stop line ${lineNum}`
                                           : `Play line ${lineNum}`
                                       }
-                                      className={`w-6 h-6 inline-flex items-center justify-center rounded border transition-colors disabled:opacity-30 cursor-pointer ${
+                                      className={`w-8 h-8 inline-flex items-center justify-center rounded border transition-colors disabled:opacity-30 cursor-pointer ${
                                         playingLineId === line.id
                                           ? 'border-blue-700 bg-blue-700 text-white'
-                                          : 'border-stone-200 bg-white text-blue-700 hover:bg-blue-50'
+                                          : 'border-stone-300 bg-white text-blue-700 hover:bg-blue-50'
                                       }`}
                                     >
                                       {playingLineId === line.id ? (
-                                        <Square className="w-2.5 h-2.5 fill-current" />
+                                        <Square className="w-3.5 h-3.5 fill-current" />
                                       ) : (
-                                        <Play className="w-2.5 h-2.5 fill-current" />
+                                        <Play className="w-3.5 h-3.5 fill-current" />
                                       )}
                                     </button>
-                                    <span className="w-px h-4 bg-stone-200 mx-0.5" aria-hidden="true" />
+                                    <span className="w-px h-5 bg-stone-300 mx-0.5" aria-hidden="true" />
                                     <button
                                       type="button"
                                       onClick={() => handleAddBarOnLine(section.id, line)}
                                       title="Add a new empty bar to this line"
-                                      className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] font-medium rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 cursor-pointer"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-sm font-medium rounded border border-stone-300 bg-white text-stone-800 hover:bg-stone-100 cursor-pointer"
                                     >
-                                      <Plus className="w-3 h-3" />
+                                      <Plus className="w-3.5 h-3.5" />
                                       Bar
                                     </button>
                                     <button
@@ -1451,13 +1462,13 @@ export function StudioView({
                                       disabled={barCount === 0}
                                       onClick={() => handleTrimBarOnLine(section.id, line)}
                                       title="Remove the last bar from this line"
-                                      className="inline-flex items-center gap-0.5 px-2 py-0.5 text-[11px] font-medium rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-35 cursor-pointer"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-sm font-medium rounded border border-stone-300 bg-white text-stone-800 hover:bg-stone-100 disabled:opacity-35 cursor-pointer"
                                     >
-                                      <Minus className="w-3 h-3" />
+                                      <Minus className="w-3.5 h-3.5" />
                                       Bar
                                     </button>
 
-                                    <span className="w-px h-4 bg-stone-200 mx-0.5" aria-hidden="true" />
+                                    <span className="w-px h-5 bg-stone-300 mx-0.5" aria-hidden="true" />
 
                                     <button
                                       type="button"
@@ -1465,9 +1476,9 @@ export function StudioView({
                                       onClick={() => moveLine(section.id, lIdx, -1)}
                                       title="Move this line above the previous line"
                                       aria-label={`Move line ${lineNum} up`}
-                                      className="w-6 h-6 inline-flex items-center justify-center rounded border border-stone-200 bg-white text-stone-600 hover:bg-stone-100 disabled:opacity-30 cursor-pointer"
+                                      className="w-8 h-8 inline-flex items-center justify-center rounded border border-stone-300 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-30 cursor-pointer"
                                     >
-                                      <ArrowUp className="w-3 h-3" />
+                                      <ArrowUp className="w-4 h-4" />
                                     </button>
                                     <button
                                       type="button"
@@ -1475,24 +1486,24 @@ export function StudioView({
                                       onClick={() => moveLine(section.id, lIdx, 1)}
                                       title="Move this line below the next line"
                                       aria-label={`Move line ${lineNum} down`}
-                                      className="w-6 h-6 inline-flex items-center justify-center rounded border border-stone-200 bg-white text-stone-600 hover:bg-stone-100 disabled:opacity-30 cursor-pointer"
+                                      className="w-8 h-8 inline-flex items-center justify-center rounded border border-stone-300 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-30 cursor-pointer"
                                     >
-                                      <ArrowDown className="w-3 h-3" />
+                                      <ArrowDown className="w-4 h-4" />
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => removeLine(section.id, line.id)}
                                       title="Delete this line"
                                       aria-label={`Delete line ${lineNum}`}
-                                      className="w-6 h-6 inline-flex items-center justify-center rounded border border-stone-200 bg-white text-stone-400 hover:text-red-600 hover:border-red-200 cursor-pointer"
+                                      className="w-8 h-8 inline-flex items-center justify-center rounded border border-stone-300 bg-white text-stone-600 hover:text-red-700 hover:border-red-300 cursor-pointer"
                                     >
-                                      <Trash2 className="w-3 h-3" />
+                                      <Trash2 className="w-4 h-4" />
                                     </button>
                                   </div>
                                 </div>
 
-                                <label className="block space-y-0.5">
-                                  <span className="text-[11px] text-stone-500">Chords</span>
+                                <label className="block space-y-1">
+                                  <span className="text-sm font-medium text-stone-700">Chords</span>
                                   <input
                                     type="text"
                                     value={line.chords}
@@ -1510,46 +1521,56 @@ export function StudioView({
                                       updateLine(section.id, line.id, 'chords', e.target.value)
                                     }
                                     placeholder="C        G        Am       F"
-                                    className="w-full rounded border border-stone-200 bg-white px-2.5 py-1.5 font-mono text-xs text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    className="w-full rounded border border-stone-300 bg-white px-3 py-2 font-mono text-sm font-medium text-stone-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
                                   />
                                 </label>
 
                                 {showSatbRows ? (
-                                  <div className="space-y-1.5">
-                                    {activePartsList.map((partKey) => (
-                                      <div key={partKey} className="flex items-center gap-2">
-                                        <span className="w-6 font-mono text-xs font-bold text-stone-700 shrink-0">
-                                          {partKey}:
-                                        </span>
-                                        <input
-                                          type="text"
-                                          value={line.parts?.[partKey] || ''}
-                                          onFocus={(e) => {
-                                            activeElementRef.current = e.currentTarget;
-                                            setActiveTarget({
-                                              kind: 'part',
-                                              sectionId: section.id,
-                                              lineId: line.id,
-                                              part: partKey,
-                                              label: `${section.label} · Line ${lineNum} (${partKey})`,
-                                            });
-                                          }}
-                                          onChange={(e) =>
-                                            updateLinePart(
-                                              section.id,
-                                              line.id,
-                                              partKey,
-                                              e.target.value
-                                            )
-                                          }
-                                          placeholder="| d : r : m : f | s : - : - : - |"
-                                          className="flex-1 rounded border border-stone-200 bg-white px-2.5 py-1.5 font-mono text-xs text-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                                        />
-                                      </div>
-                                    ))}
-                                    <div className="flex items-center gap-2">
-                                      <span className="w-6 text-[10px] font-medium text-stone-500 shrink-0">
-                                        Ins:
+                                  <div className="space-y-2">
+                                    {activePartsList.map((partKey) => {
+                                      const fullName =
+                                        partKey === 'S'
+                                          ? 'Soprano'
+                                          : partKey === 'A'
+                                          ? 'Alto'
+                                          : partKey === 'T'
+                                          ? 'Tenor'
+                                          : 'Bass';
+                                      return (
+                                        <div key={partKey} className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                                          <span className="w-20 text-sm font-semibold text-stone-800 shrink-0">
+                                            {fullName}
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={line.parts?.[partKey] || ''}
+                                            onFocus={(e) => {
+                                              activeElementRef.current = e.currentTarget;
+                                              setActiveTarget({
+                                                kind: 'part',
+                                                sectionId: section.id,
+                                                lineId: line.id,
+                                                part: partKey,
+                                                label: `${section.label} · Line ${lineNum} (${fullName})`,
+                                              });
+                                            }}
+                                            onChange={(e) =>
+                                              updateLinePart(
+                                                section.id,
+                                                line.id,
+                                                partKey,
+                                                e.target.value
+                                              )
+                                            }
+                                            placeholder="| d : r : m : f | s : - : - : - |"
+                                            className="flex-1 rounded border border-stone-300 bg-white px-3 py-2 font-mono text-sm font-medium text-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                          />
+                                        </div>
+                                      );
+                                    })}
+                                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                                      <span className="w-20 text-sm font-medium text-stone-700 shrink-0">
+                                        Cue
                                       </span>
                                       <input
                                         type="text"
@@ -1573,13 +1594,13 @@ export function StudioView({
                                           )
                                         }
                                         placeholder="Optional instrument cue"
-                                        className="flex-1 rounded border border-stone-200 bg-white px-2.5 py-1 text-xs italic text-stone-600 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                        className="flex-1 rounded border border-stone-300 bg-white px-3 py-2 text-sm italic text-stone-700 focus:outline-none focus:ring-2 focus:ring-blue-600"
                                       />
                                     </div>
                                   </div>
                                 ) : (
-                                  <label className="block space-y-0.5">
-                                    <span className="text-[11px] text-stone-500">Tonic Sol-fa</span>
+                                  <label className="block space-y-1">
+                                    <span className="text-sm font-medium text-stone-700">Tonic Sol-fa</span>
                                     <input
                                       type="text"
                                       value={line.solfa}
@@ -1597,13 +1618,13 @@ export function StudioView({
                                         updateLine(section.id, line.id, 'solfa', e.target.value)
                                       }
                                       placeholder="| d : r : m : f | s : - : - : - |"
-                                      className="w-full rounded border border-stone-200 bg-white px-2.5 py-1.5 font-mono text-xs text-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                      className="w-full rounded border border-stone-300 bg-white px-3 py-2 font-mono text-sm font-medium text-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-600"
                                     />
                                   </label>
                                 )}
 
-                                <label className="block space-y-0.5">
-                                  <span className="text-[11px] text-stone-500">Lyrics</span>
+                                <label className="block space-y-1">
+                                  <span className="text-sm font-medium text-stone-700">Lyrics</span>
                                   <input
                                     type="text"
                                     value={line.lyrics}
@@ -1621,43 +1642,51 @@ export function StudioView({
                                       updateLine(section.id, line.id, 'lyrics', e.target.value)
                                     }
                                     placeholder="Write lyrics matching the Sol-fa phrase..."
-                                    className="w-full rounded border border-stone-200 bg-white px-2.5 py-1.5 text-sm text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                    className="w-full rounded border border-stone-300 bg-white px-3 py-2 text-base text-[#141416] focus:outline-none focus:ring-2 focus:ring-blue-600"
                                   />
                                 </label>
                               </>
                             ) : (
                               <>
                                 {line.chords.trim() && (
-                                  <pre className="font-mono text-xs font-semibold text-stone-500 whitespace-pre leading-snug">
-                                    {hasLineParts ? `     ${line.chords}` : line.chords}
+                                  <pre className="font-mono text-sm font-semibold text-stone-700 whitespace-pre leading-snug">
+                                    {hasLineParts ? `          ${line.chords}` : line.chords}
                                   </pre>
                                 )}
 
                                 {hasLineParts ? (
-                                  <div className="space-y-0.5">
+                                  <div className="space-y-1">
                                     {(['S', 'A', 'T', 'B'] as const).map((partKey) => {
                                       const val = line.parts?.[partKey];
                                       if (!val?.trim()) return null;
+                                      const fullName =
+                                        partKey === 'S'
+                                          ? 'Soprano'
+                                          : partKey === 'A'
+                                          ? 'Alto'
+                                          : partKey === 'T'
+                                          ? 'Tenor'
+                                          : 'Bass';
                                       return (
-                                        <div key={partKey} className="flex items-baseline gap-2">
-                                          <span className="w-5 font-mono text-xs font-bold text-stone-700 shrink-0">
-                                            {partKey}:
+                                        <div key={partKey} className="flex items-baseline gap-3">
+                                          <span className="w-20 text-sm font-bold text-stone-900 shrink-0">
+                                            {fullName}:
                                           </span>
-                                          <pre className="font-mono text-sm font-medium text-blue-700 whitespace-pre leading-snug">
+                                          <pre className="font-mono text-base font-medium text-blue-800 whitespace-pre leading-snug">
                                             {val}
                                           </pre>
                                         </div>
                                       );
                                     })}
                                     {line.parts?.inst?.trim() && (
-                                      <p className="text-xs italic text-stone-500 pl-7">
+                                      <p className="text-sm italic text-stone-700 pl-23">
                                         Inst: {line.parts.inst}
                                       </p>
                                     )}
                                   </div>
                                 ) : (
                                   line.solfa.trim() && (
-                                    <pre className="font-mono text-sm font-medium text-blue-700 whitespace-pre leading-snug">
+                                    <pre className="font-mono text-base font-medium text-blue-800 whitespace-pre leading-snug">
                                       {line.solfa}
                                     </pre>
                                   )
@@ -1693,18 +1722,31 @@ export function StudioView({
             )}
 
             {isEditingScore && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-stone-200 pt-4 no-print">
-                <span className="text-xs text-stone-500 mr-1">Add section:</span>
-                {SECTION_KINDS.map((kind) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => addSection(kind)}
-                    className="px-2.5 py-1 text-xs font-medium rounded-md border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 cursor-pointer"
+              <div className="flex items-center border-t border-stone-200 pt-4 no-print">
+                <label className="inline-flex items-center gap-2 text-xs text-stone-600">
+                  <span>Add section</span>
+                  <select
+                    aria-label="Add section"
+                    defaultValue=""
+                    onChange={(e) => {
+                      const val = e.target.value as SectionKind;
+                      if (val) {
+                        addSection(val);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-800 hover:bg-stone-50 focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
                   >
-                    {kind}
-                  </button>
-                ))}
+                    <option value="" disabled>
+                      Choose...
+                    </option>
+                    {SECTION_KINDS.map((kind) => (
+                      <option key={kind} value={kind}>
+                        {kind}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
             )}
           </section>
@@ -1713,7 +1755,7 @@ export function StudioView({
         {/* Musical Notes */}
         {(song.musicalNotes?.trim() || (isEditingScore && displayMode !== 'staff')) && (
           <section className="border-t border-stone-200 pt-5 space-y-2">
-            <h2 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
+            <h2 className="text-sm font-semibold text-stone-800">
               Performance Notes
             </h2>
             {isEditingScore ? (

@@ -129,18 +129,29 @@ export function getKeyChords(key: string): string[] {
   const clean = (key || 'C').trim();
   const map: Record<string, string[]> = {
     C: ['C', 'Dm', 'Em', 'F', 'G', 'G7', 'Am', 'C/E'],
-    G: ['G', 'Am', 'Bm', 'C', 'D', 'D7', 'Em', 'G/B'],
+    Db: ['Db', 'Ebm', 'Fm', 'Gb', 'Ab', 'Ab7', 'Bbm', 'Db/F'],
     D: ['D', 'Em', 'F#m', 'G', 'A', 'A7', 'Bm', 'D/F#'],
-    A: ['A', 'Bm', 'C#m', 'D', 'E', 'E7', 'F#m', 'A/C#'],
+    Eb: ['Eb', 'Fm', 'Gm', 'Ab', 'Bb', 'Bb7', 'Cm', 'Eb/G'],
     E: ['E', 'F#m', 'G#m', 'A', 'B', 'B7', 'C#m', 'E/G#'],
     F: ['F', 'Gm', 'Am', 'Bb', 'C', 'C7', 'Dm', 'F/A'],
-    Bb: ['Bb', 'Cm', 'Dm', 'Eb', 'F', 'F7', 'Gm', 'Bb/D'],
-    Eb: ['Eb', 'Fm', 'Gm', 'Ab', 'Bb', 'Bb7', 'Cm', 'Eb/G'],
+    Gb: ['Gb', 'Abm', 'Bbm', 'Cb', 'Db', 'Db7', 'Ebm', 'Gb/Bb'],
+    G: ['G', 'Am', 'Bm', 'C', 'D', 'D7', 'Em', 'G/B'],
     Ab: ['Ab', 'Bbm', 'Cm', 'Db', 'Eb', 'Eb7', 'Fm', 'Ab/C'],
+    A: ['A', 'Bm', 'C#m', 'D', 'E', 'E7', 'F#m', 'A/C#'],
+    Bb: ['Bb', 'Cm', 'Dm', 'Eb', 'F', 'F7', 'Gm', 'Bb/D'],
+    B: ['B', 'C#m', 'D#m', 'E', 'F#', 'F#7', 'G#m', 'B/D#'],
     Am: ['Am', 'Dm', 'E', 'E7', 'F', 'G', 'C', 'Bdim'],
-    Em: ['Em', 'Am', 'B', 'B7', 'C', 'D', 'G', 'F#dim'],
+    Bbm: ['Bbm', 'Ebm', 'F', 'F7', 'Gb', 'Ab', 'Db', 'Cdim'],
+    Bm: ['Bm', 'Em', 'F#', 'F#7', 'G', 'A', 'D', 'C#dim'],
+    Cm: ['Cm', 'Fm', 'G', 'G7', 'Ab', 'Bb', 'Eb', 'Ddim'],
+    'C#m': ['C#m', 'F#m', 'G#', 'G#7', 'A', 'B', 'E', 'D#dim'],
     Dm: ['Dm', 'Gm', 'A', 'A7', 'Bb', 'C', 'F', 'Edim'],
+    Ebm: ['Ebm', 'Abm', 'Bb', 'Bb7', 'Cb', 'Db', 'Gb', 'Fdim'],
+    Em: ['Em', 'Am', 'B', 'B7', 'C', 'D', 'G', 'F#dim'],
+    Fm: ['Fm', 'Bbm', 'C', 'C7', 'Db', 'Eb', 'Ab', 'Gdim'],
+    'F#m': ['F#m', 'Bm', 'C#', 'C#7', 'D', 'E', 'A', 'G#dim'],
     Gm: ['Gm', 'Cm', 'D', 'D7', 'Eb', 'F', 'Bb', 'Adim'],
+    'G#m': ['G#m', 'C#m', 'D#', 'D#7', 'E', 'F#', 'B', 'A#dim'],
   };
   return map[clean] || map.C;
 }
@@ -218,9 +229,37 @@ const PART_RANGES: Record<'S' | 'A' | 'T' | 'B', { min: number; max: number; lab
   B: { min: -19, max: 2, label: 'Bass (f,, to r)' },
 };
 
+function isValidBeatCountForMeter(beats: number, timeSignature: string): boolean {
+  const sig = (timeSignature || '4/4').trim();
+  const [numStr, denStr] = sig.split('/');
+  const num = Number(numStr) || 4;
+  const den = Number(denStr) || 4;
+
+  if (beats === num) return true;
+  if (den === 8 && num === 6) return beats === 2 || beats === 3 || beats === 6; // 2×3 or 3×2 hemiola
+  if (den === 8 && num === 9) return beats === 3 || beats === 9; // 3×3 compound
+  if (den === 8 && num === 12) return beats === 4 || beats === 6 || beats === 12; // 4×3 or 6×2 Nigerian worship/highlife swing
+  if (den === 8 && num === 7) return beats === 3 || beats === 7; // 2+2+3 afro-fusion
+  if (num === 2 && den === 2) return beats === 2 || beats === 4; // cut time / fast highlife
+  if (num === 5 && den === 4) return beats === 2 || beats === 3 || beats === 5; // 3+2 or 2+3
+  return false;
+}
+
+function getMeterExpectedHint(timeSignature: string): string {
+  const sig = (timeSignature || '4/4').trim();
+  if (sig === '6/8') return '6 pulses (or 2 / 3 compound beats) for 6/8';
+  if (sig === '9/8') return '9 pulses (or 3 compound beats) for 9/8';
+  if (sig === '12/8') return '12 pulses (or 4 / 6 compound beats) for 12/8';
+  if (sig === '7/8') return '7 pulses (or 3 groups of 2+2+3) for 7/8';
+  if (sig === '2/2') return '2 half-note beats (or 4 pulses) for 2/2';
+  if (sig === '5/4') return '5 beats (or 3+2 grouping) for 5/4';
+  const [numStr] = sig.split('/');
+  return `${Number(numStr) || 4} beat slots for ${sig}`;
+}
+
 function inspectSolfaString(
   raw: string,
-  expectedBeats: number,
+  timeSignature: string,
   sectionLabel: string,
   lineNumber: number,
   partTag: string | null,
@@ -250,15 +289,14 @@ function inspectSolfaString(
     measures.forEach((measure, mIdx) => {
       const colonCount = (measure.match(/:/g) || []).length;
       const beats = colonCount + 1;
-      const validCompound68 = expectedBeats === 6 && (beats === 2 || beats === 6 || beats === 3);
-      if (beats !== expectedBeats && !validCompound68 && measures.length > 1) {
+      if (!isValidBeatCountForMeter(beats, timeSignature) && measures.length > 1) {
         issues.push({
           id: `${label}-${lineNumber}-bar-${mIdx}`,
           severity: 'info',
           category: 'Barlines',
           sectionLabel: label,
           lineNumber,
-          message: `Bar ${mIdx + 1} has ${beats} beat slot${beats === 1 ? '' : 's'} (expected ${expectedBeats} for ${expectedBeats === 6 ? '6/8' : `${expectedBeats}/4`}).`,
+          message: `Bar ${mIdx + 1} has ${beats} beat slot${beats === 1 ? '' : 's'} (expected ${getMeterExpectedHint(timeSignature)}).`,
         });
       }
     });
@@ -333,7 +371,7 @@ function inspectSolfaString(
 
 export function analyzeSongWork(song: Song): RuleIssue[] {
   const issues: RuleIssue[] = [];
-  const expectedBeats = getExpectedBeatsPerBar(song.timeSignature);
+  const timeSig = song.timeSignature || '4/4';
   const purposeMeta = getPurposeMeta(song.purpose);
 
   for (const section of song.sections) {
@@ -367,7 +405,7 @@ export function analyzeSongWork(song: Song): RuleIssue[] {
         purposeMeta.partLabels.forEach((p) => {
           const val = line.parts?.[p];
           if (val?.trim()) {
-            inspectSolfaString(val, expectedBeats, section.label, lineNumber, p, issues);
+            inspectSolfaString(val, timeSig, section.label, lineNumber, p, issues);
           }
         });
       }
@@ -375,7 +413,7 @@ export function analyzeSongWork(song: Song): RuleIssue[] {
       if (line.solfa.trim()) {
         inspectSolfaString(
           line.solfa,
-          expectedBeats,
+          timeSig,
           section.label,
           lineNumber,
           purposeMeta.usesMultiParts ? 'Melody' : null,

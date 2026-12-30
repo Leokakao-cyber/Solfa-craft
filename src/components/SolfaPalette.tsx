@@ -29,7 +29,20 @@ const BAR_SYMBOLS = [
   { label: '~', value: '~ ' },
 ];
 
-const CHROMATICS = ['de', 'ra', 're', 'ma', 'fe', 'ba', 'se', 'la', 'le', 'ta'];
+const CHROMATICS: Array<{ note: string; meaning: string }> = [
+  { note: 'de', meaning: '♯d' },
+  { note: 'ra', meaning: '♭r' },
+  { note: 're', meaning: '♯r' },
+  { note: 'ma', meaning: '♭m' },
+  { note: 'fe', meaning: '♯f' },
+  { note: 'ba', meaning: '♭s' },
+  { note: 'se', meaning: '♯s' },
+  { note: 'la', meaning: '♭l' },
+  { note: 'le', meaning: '♯l' },
+  { note: 'ta', meaning: '♭t' },
+];
+
+const CHROMATIC_OCTAVES = ["ma'", "fe'", "se'", "ta'", 'ma,', 'fe,', 'se,', 'la,', 'le,', 'ta,'];
 
 const DYNAMICS = ['p', 'mp', 'mf', 'f', 'ff', 'cresc.', 'dim.', 'rit.', 'Fine', 'D.C. al Fine'];
 
@@ -53,8 +66,8 @@ export function SolfaPalette({
 
   const tabs: Array<{ id: PaletteTab; label: string }> = [
     { id: 'notes', label: 'Notes' },
+    { id: 'accidentals', label: 'Minor / Chromatic' },
     { id: 'bars', label: 'Bars' },
-    { id: 'accidentals', label: 'Sharp / Flat' },
     { id: 'chords', label: `Chords (${currentKey})` },
     { id: 'dynamics', label: 'Dynamics' },
     { id: 'instruments', label: 'Instruments' },
@@ -70,10 +83,10 @@ export function SolfaPalette({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-3 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   tab === item.id
                     ? 'bg-stone-100 text-[#141416]'
-                    : 'text-stone-500 hover:text-[#141416]'
+                    : 'text-stone-700 hover:text-[#141416]'
                 }`}
               >
                 {item.label}
@@ -90,7 +103,7 @@ export function SolfaPalette({
               className={`w-7 h-7 inline-flex items-center justify-center rounded-full border transition-colors cursor-pointer ${
                 soundEnabled
                   ? 'border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100'
-                  : 'border-stone-200 bg-white text-stone-400 hover:text-stone-700'
+                  : 'border-stone-300 bg-white text-stone-700 hover:text-[#141416]'
               }`}
             >
               {soundEnabled ? (
@@ -131,7 +144,7 @@ export function SolfaPalette({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleNoteTap(n)}
-                className="min-w-[34px] h-8 px-1.5 rounded-md border border-stone-200 bg-white font-mono text-xs text-stone-800 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
+                className="min-w-[36px] h-9 px-2 rounded-md border border-stone-300 bg-white font-mono text-sm font-medium text-stone-900 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
               >
                 {n}
               </button>
@@ -143,7 +156,7 @@ export function SolfaPalette({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => handleNoteTap(n)}
-                className="min-w-[34px] h-8 px-1.5 rounded-md border border-stone-200 bg-white font-mono text-xs text-stone-600 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
+                className="min-w-[36px] h-9 px-2 rounded-md border border-stone-300 bg-white font-mono text-sm font-medium text-stone-800 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
               >
                 {n}
               </button>
@@ -168,18 +181,36 @@ export function SolfaPalette({
         )}
 
         {tab === 'accidentals' && (
-          <div className="flex flex-wrap gap-1.5">
-            {CHROMATICS.map((ch) => (
-              <button
-                key={ch}
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleNoteTap(ch)}
-                className="min-w-[42px] h-9 px-3 rounded-md border border-stone-200 bg-stone-50 font-mono text-sm font-semibold text-blue-800 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
-              >
-                {ch}
-              </button>
-            ))}
+          <div className="space-y-2">
+            <div className="flex flex-wrap gap-1.5">
+              {CHROMATICS.map((ch) => (
+                <button
+                  key={ch.note}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleNoteTap(ch.note)}
+                  title={`${ch.note} (${ch.meaning})`}
+                  className="h-10 px-3 rounded-md border border-stone-200 bg-stone-50 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer inline-flex items-baseline gap-1.5"
+                >
+                  <span className="font-mono text-sm font-bold text-blue-800">{ch.note}</span>
+                  <span className="text-xs font-medium text-stone-600">{ch.meaning}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-stone-100">
+              <span className="text-xs font-medium text-stone-600 mr-1">Octaves:</span>
+              {CHROMATIC_OCTAVES.map((ch) => (
+                <button
+                  key={ch}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleNoteTap(ch)}
+                  className="min-w-[42px] h-9 px-2.5 rounded-md border border-stone-300 bg-white font-mono text-sm font-semibold text-stone-900 hover:border-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
+                >
+                  {ch}
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
@@ -234,7 +265,7 @@ export function SolfaPalette({
           </div>
         )}
 
-        <p className="text-[11px] text-stone-400">
+        <p className="text-sm text-stone-700">
           Target: {targetLabel}
         </p>
       </div>

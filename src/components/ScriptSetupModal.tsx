@@ -7,7 +7,7 @@ import {
   getPurposeMeta,
   getTempoMarking,
 } from '../lib/solfaRules';
-import { MUSICAL_KEYS, SONG_STYLES, TIME_SIGNATURES } from '../lib/musicUtils';
+import { MUSICAL_KEYS, SONG_STYLES, TIME_SIGNATURES, TIME_SIGNATURE_LABELS } from '../lib/musicUtils';
 
 interface ScriptSetupModalProps {
   onClose: () => void;
@@ -203,7 +203,7 @@ export function ScriptSetupModal({ onClose, onCreateScript }: ScriptSetupModalPr
                   >
                     {TIME_SIGNATURES.map((ts) => (
                       <option key={ts} value={ts}>
-                        {ts}
+                        {TIME_SIGNATURE_LABELS[ts] || ts}
                       </option>
                     ))}
                   </select>

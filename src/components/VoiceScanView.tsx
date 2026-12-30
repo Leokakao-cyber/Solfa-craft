@@ -10,11 +10,17 @@ import {
   Trash2,
   Cpu,
 } from 'lucide-react';
-import type { ScriptPurpose, Song, VoiceTranscriptionResponse } from '../types/song';
+import type {
+  PitchAnalysisSummary,
+  ScriptPurpose,
+  Song,
+  VoiceTranscriptionResponse,
+} from '../types/song';
 import {
   MUSICAL_KEYS,
   SONG_STYLES,
   TIME_SIGNATURES,
+  TIME_SIGNATURE_LABELS,
   blobToBase64,
   convertAudioBlobToWav16k,
   formatDuration,
@@ -22,7 +28,12 @@ import {
   normalizeAudioMime,
 } from '../lib/musicUtils';
 import { StaffNotationViewer } from './StaffNotationViewer';
-import { transcribeAudioOffline } from '../lib/offlineTranscriber';
+import { compileSongToAbc } from '../lib/solfaToAbc';
+import {
+  analyzeAudioPitchOffline,
+  sanitizeSolfaLineToCurwen,
+  transcribeAudioOffline,
+} from '../lib/offlineTranscriber';
 
 interface VoiceScanViewProps {
   currentSongTitle: string;
@@ -60,9 +71,11 @@ export function VoiceScanView({
   const [result, setResult] = useState<{
     rawTranscript: string;
     phrasingNotes: string[];
+    pitchAnalysis?: PitchAnalysisSummary;
     song: Song;
   } | null>(null);
   const [previewTranspose, setPreviewTranspose] = useState(0);
+  const [staffSolfaPos, setStaffSolfaPos] = useState<'above' | 'below'>('above');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -286,8 +299,35 @@ export function VoiceScanView({
     const timeoutId = window.setTimeout(() => controller.abort(), 90000);
 
     try {
-      // Re-encode browser MediaRecorder clips and standard uploads to clean 16 kHz mono WAV
-      // so Gemini never rejects malformed/headerless container segments with a 400 error.
+      // 1. Run fast on-device YIN pitch & key analysis FIRST so the online AI can cross-check
+      // the true acoustic pitch, timing, repeated syllables, and minor/chromatic notes.
+      let measuredAnalysis: PitchAnalysisSummary | undefined;
+      let pitchFingerprint: Record<string, unknown> | undefined;
+      try {
+        const dsp = await analyzeAudioPitchOffline(audioBlob, {
+          preferredKey,
+          timeSignature,
+        });
+        measuredAnalysis = { ...dsp.pitchAnalysis, source: 'hybrid-online' };
+        pitchFingerprint = {
+          detectedKey: dsp.pitchAnalysis.detectedKey,
+          mode: dsp.pitchAnalysis.mode,
+          keyConfidencePct: dsp.pitchAnalysis.keyConfidencePct,
+          tempoBpm: dsp.pitchAnalysis.tempoBpm,
+          tuningAccuracyPct: dsp.pitchAnalysis.tuningAccuracyPct,
+          avgCentsOffset: dsp.pitchAnalysis.avgCentsOffset,
+          chromaticNotes: dsp.pitchAnalysis.chromaticNotes,
+          repeatedNoteCount: dsp.pitchAnalysis.repeatedNoteCount,
+          noteSequence: dsp.pitchAnalysis.noteEvents
+            .slice(0, 64)
+            .map((e) => `${e.startSec}s:${e.solfa}(${e.durationSec}s)`)
+            .join(' '),
+        };
+      } catch {
+        // Proceed with pure audio if clip is speech-only or very soft
+      }
+
+      // 2. Re-encode audio to clean 16 kHz mono WAV so container headers are always valid
       const normalizedWav = await convertAudioBlobToWav16k(audioBlob);
       const payloadBlob = normalizedWav?.blob || audioBlob;
       const payloadMime = normalizedWav?.mimeType || normalizeAudioMime(audioMime, audioName);
@@ -306,6 +346,7 @@ export function VoiceScanView({
           style,
           purpose,
           lyricsHint: lyricsHint.trim() || undefined,
+          pitchFingerprint,
         }),
       });
 
@@ -320,6 +361,11 @@ export function VoiceScanView({
         error?: string;
         engineUsed?: string;
         usedFallback?: boolean;
+        pitchCheck?: {
+          detectedKey?: string;
+          mode?: 'Major' | 'Minor';
+          keyFeedback?: string;
+        };
       };
       if (!response.ok) {
         throw new Error(data.error || 'Voice transcription could not be completed.');
@@ -332,15 +378,57 @@ export function VoiceScanView({
         },
         'voice'
       );
+
+      // Final client-side pure Curwen Sol-fa guard & live ABC staff engraving with Sol-fa labels
+      const sanitizedSong: Song = {
+        ...hydrated,
+        sections: hydrated.sections.map((sec) => ({
+          ...sec,
+          lines: sec.lines.map((ln) => ({
+            ...ln,
+            solfa: sanitizeSolfaLineToCurwen(ln.solfa, hydrated.key),
+            parts: ln.parts
+              ? {
+                  ...ln.parts,
+                  S: ln.parts.S ? sanitizeSolfaLineToCurwen(ln.parts.S, hydrated.key) : '',
+                  A: ln.parts.A ? sanitizeSolfaLineToCurwen(ln.parts.A, hydrated.key) : '',
+                  T: ln.parts.T ? sanitizeSolfaLineToCurwen(ln.parts.T, hydrated.key) : '',
+                  B: ln.parts.B ? sanitizeSolfaLineToCurwen(ln.parts.B, hydrated.key) : '',
+                }
+              : undefined,
+          })),
+        })),
+      };
+      sanitizedSong.abc = compileSongToAbc(sanitizedSong, {
+        solfaPosition: staffSolfaPos,
+        multiVoiceSatb: purpose === 'choir-satb' || purpose === 'hymn',
+      });
+
+      const mergedPitch: PitchAnalysisSummary | undefined = measuredAnalysis
+        ? {
+            ...measuredAnalysis,
+            detectedKey: data.pitchCheck?.detectedKey || sanitizedSong.key || measuredAnalysis.detectedKey,
+            mode:
+              data.pitchCheck?.mode ||
+              (sanitizedSong.key.endsWith('m') ? 'Minor' : measuredAnalysis.mode),
+            keyFeedback: data.pitchCheck?.keyFeedback || measuredAnalysis.keyFeedback,
+          }
+        : undefined;
+
       setResult({
         rawTranscript: data.rawTranscript,
         phrasingNotes: Array.isArray(data.phrasingNotes) ? data.phrasingNotes : [],
-        song: hydrated,
+        pitchAnalysis: mergedPitch,
+        song: sanitizedSong,
       });
       if (data.usedFallback && data.engineUsed) {
-        setEngineNote(`Processed via backup model (${data.engineUsed}) because the primary model was busy.`);
+        setEngineNote(`Hybrid pitch + backup model (${data.engineUsed}) completed.`);
       } else if (data.engineUsed) {
-        setEngineNote(`Transcribed with ${data.engineUsed}.`);
+        setEngineNote(
+          measuredAnalysis
+            ? `Hybrid Pitch Engine + ${data.engineUsed} balanced your key, timing, and Sol-fa.`
+            : `Transcribed with ${data.engineUsed}.`
+        );
       }
       setPreviewTranspose(0);
     } catch (err) {
@@ -568,7 +656,7 @@ export function VoiceScanView({
                 <option value="Auto">Auto-detect meter</option>
                 {TIME_SIGNATURES.map((ts) => (
                   <option key={ts} value={ts}>
-                    {ts}
+                    {TIME_SIGNATURE_LABELS[ts] || ts}
                   </option>
                 ))}
               </select>
@@ -682,20 +770,94 @@ export function VoiceScanView({
             </div>
           </div>
 
+          {result.pitchAnalysis && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-[#141416]">
+                  Key, Pitch &amp; Tuning Check
+                </h3>
+                <span className="text-sm font-medium text-blue-800">
+                  {result.pitchAnalysis.source === 'hybrid-online'
+                    ? 'Hybrid Waveform + AI Balance'
+                    : 'Offline YIN Pitch Engine'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-md bg-white border border-stone-200 px-3 py-2">
+                  <div className="text-xs text-stone-600">Detected Key</div>
+                  <div className="text-lg font-bold text-[#141416]">
+                    {result.pitchAnalysis.detectedKey}{' '}
+                    <span className="text-sm font-medium text-stone-700">
+                      {result.pitchAnalysis.mode}
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded-md bg-white border border-stone-200 px-3 py-2">
+                  <div className="text-xs text-stone-600">Tuning Accuracy</div>
+                  <div className="text-lg font-bold text-blue-800 tabular-nums">
+                    {result.pitchAnalysis.tuningAccuracyPct}%
+                  </div>
+                </div>
+                <div className="rounded-md bg-white border border-stone-200 px-3 py-2">
+                  <div className="text-xs text-stone-600">Tempo</div>
+                  <div className="text-lg font-bold text-[#141416] tabular-nums">
+                    {result.pitchAnalysis.tempoBpm} BPM
+                  </div>
+                </div>
+                <div className="rounded-md bg-white border border-stone-200 px-3 py-2">
+                  <div className="text-xs text-stone-600">Notes Detected</div>
+                  <div className="text-lg font-bold text-[#141416] tabular-nums">
+                    {result.pitchAnalysis.noteCount}
+                    {result.pitchAnalysis.repeatedNoteCount > 0 && (
+                      <span className="ml-1.5 text-xs font-medium text-stone-600">
+                        ({result.pitchAnalysis.repeatedNoteCount} repeated)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-sm text-stone-800">{result.pitchAnalysis.keyFeedback}</p>
+
+              {(result.pitchAnalysis.chromaticNotes.length > 0 ||
+                result.pitchAnalysis.driftNotes.length > 0) && (
+                <div className="flex flex-wrap gap-x-6 gap-y-1.5 text-sm text-stone-800 pt-1 border-t border-blue-100">
+                  {result.pitchAnalysis.chromaticNotes.length > 0 && (
+                    <div>
+                      <span className="font-semibold text-[#141416]">Minor / Chromatic: </span>
+                      <span className="font-mono font-bold text-blue-800">
+                        {result.pitchAnalysis.chromaticNotes.join(', ')}
+                      </span>
+                    </div>
+                  )}
+                  {result.pitchAnalysis.driftNotes.length > 0 && (
+                    <div>
+                      <span className="font-semibold text-[#141416]">Pitch drift check: </span>
+                      <span className="font-mono text-stone-700">
+                        {result.pitchAnalysis.driftNotes.join(', ')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <div className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
+              <h3 className="text-sm font-semibold tracking-wide text-stone-800 uppercase">
                 Recognized Voice Transcript
               </h3>
-              <p className="rounded-lg border border-stone-200 bg-stone-50 p-4 text-sm text-stone-700 whitespace-pre-wrap leading-relaxed min-h-[100px]">
+              <p className="rounded-lg border border-stone-200 bg-stone-50 p-4 text-sm text-stone-800 whitespace-pre-wrap leading-relaxed min-h-[100px]">
                 {result.rawTranscript || 'Melodic take (no spoken lyrics detected).'}
               </p>
             </div>
             <div className="space-y-2">
-              <h3 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
-                Punctuation &amp; Musical Phrasing Notes
+              <h3 className="text-sm font-semibold tracking-wide text-stone-800 uppercase">
+                Pitch, Timing &amp; Phrasing Notes
               </h3>
-              <ul className="rounded-lg border border-stone-200 bg-stone-50 p-4 text-sm text-stone-700 space-y-1.5 list-disc list-inside min-h-[100px]">
+              <ul className="rounded-lg border border-stone-200 bg-stone-50 p-4 text-sm text-stone-800 space-y-1.5 list-disc list-inside min-h-[100px]">
                 {result.phrasingNotes.length > 0 ? (
                   result.phrasingNotes.map((n, idx) => <li key={idx}>{n}</li>)
                 ) : (
@@ -706,9 +868,45 @@ export function VoiceScanView({
           </div>
 
           <div className="space-y-3 border-t border-stone-200 pt-6">
-            <h3 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
-              Engraved Staff Notation
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold tracking-wide text-stone-800 uppercase">
+                Engraved Staff Notation
+              </h3>
+              <div className="inline-flex rounded-md border border-stone-200 bg-stone-50 p-0.5">
+                {(['above', 'below'] as const).map((pos) => (
+                  <button
+                    key={pos}
+                    type="button"
+                    onClick={() => {
+                      setStaffSolfaPos(pos);
+                      setResult((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              song: {
+                                ...prev.song,
+                                abc: compileSongToAbc(prev.song, {
+                                  solfaPosition: pos,
+                                  multiVoiceSatb:
+                                    prev.song.purpose === 'choir-satb' ||
+                                    prev.song.purpose === 'hymn',
+                                }),
+                              },
+                            }
+                          : prev
+                      );
+                    }}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                      staffSolfaPos === pos
+                        ? 'bg-white text-[#141416] shadow-xs'
+                        : 'text-stone-700 hover:text-[#141416]'
+                    }`}
+                  >
+                    Sol-fa {pos === 'above' ? 'Above' : 'Below'}
+                  </button>
+                ))}
+              </div>
+            </div>
             <StaffNotationViewer
               abc={result.song.abc}
               baseKey={result.song.key}
@@ -720,27 +918,45 @@ export function VoiceScanView({
           </div>
 
           <div className="space-y-5 border-t border-stone-200 pt-6">
-            <h3 className="text-xs font-semibold tracking-wider text-stone-500 uppercase">
-              Aligned Tonic Sol-fa &amp; Lyrics
+            <h3 className="text-sm font-semibold tracking-wide text-stone-800 uppercase">
+              Pure Tonic Sol-fa, Chords &amp; Lyrics
             </h3>
             {result.song.sections.map((sec) => (
               <div key={sec.id} className="space-y-2.5">
-                <h4 className="font-display text-lg font-semibold text-blue-800">{sec.label}</h4>
-                <div className="space-y-3">
+                <h4 className="font-display text-xl font-semibold text-blue-800">{sec.label}</h4>
+                <div className="space-y-4">
                   {sec.lines.map((ln) => (
-                    <div key={ln.id} className="space-y-0.5 overflow-x-auto">
+                    <div
+                      key={ln.id}
+                      className="space-y-1 rounded-lg border border-stone-200 bg-stone-50/70 px-4 py-3 overflow-x-auto"
+                    >
                       {ln.chords.trim() && (
-                        <pre className="font-mono text-xs font-semibold text-stone-500 whitespace-pre">
-                          {ln.chords}
-                        </pre>
+                        <div className="flex items-baseline gap-3">
+                          <span className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-stone-600">
+                            Chords
+                          </span>
+                          <pre className="font-mono text-sm font-semibold text-stone-800 whitespace-pre">
+                            {ln.chords}
+                          </pre>
+                        </div>
                       )}
                       {ln.solfa.trim() && (
-                        <pre className="font-mono text-sm font-medium text-blue-700 whitespace-pre">
-                          {ln.solfa}
-                        </pre>
+                        <div className="flex items-baseline gap-3">
+                          <span className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-blue-800">
+                            Sol-fa
+                          </span>
+                          <pre className="font-mono text-base font-bold text-blue-800 whitespace-pre">
+                            {ln.solfa}
+                          </pre>
+                        </div>
                       )}
                       {ln.lyrics.trim() && (
-                        <p className="font-display text-base text-[#141416]">{ln.lyrics}</p>
+                        <div className="flex items-baseline gap-3 pt-0.5">
+                          <span className="w-16 shrink-0 text-xs font-semibold uppercase tracking-wide text-stone-600">
+                            Lyrics
+                          </span>
+                          <p className="font-display text-lg text-[#141416]">{ln.lyrics}</p>
+                        </div>
                       )}
                     </div>
                   ))}
