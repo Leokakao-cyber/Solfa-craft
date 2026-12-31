@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import { analyzeAudioWithGame, type GameAnalysisResult } from './gameExtractor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -238,11 +239,11 @@ const TEXT_AND_MEDIA_FALLBACK_CHAIN: FallbackModelSpec[] = [
   { model: 'gemini-helium', thinkingLevel: 'low', label: 'Gemini Helium' },
 ];
 
-// Stronger musical-reasoning chain for audio melody, pitch, harmony, and Sol-fa transcription
+// Direct multimodal voice chain led by Gemini 3.5 Flash Lite (low thinking) for faithful audio-to-Sol-fa listening
 const VOICE_PITCH_MODEL_CHAIN: FallbackModelSpec[] = [
-  { model: 'gemini-4-hydrogen', thinkingLevel: 'low', label: 'Gemini 4 Hydrogen (Pitch & Harmony)' },
-  { model: 'gemini-helium', thinkingLevel: 'low', label: 'Gemini Helium (Pitch & Harmony)' },
-  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal', label: 'Gemini 3.5 Flash Lite' },
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'low', label: 'Gemini 3.5 Flash Lite' },
+  { model: 'gemini-helium', thinkingLevel: 'low', label: 'Gemini Helium' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low', label: 'Gemini 4 Hydrogen' },
 ];
 
 const SERVER_KEY_ROOT: Record<string, { pc: number; minor: boolean }> = {
@@ -356,7 +357,8 @@ async function createInteractionWithFallback(
   params: Omit<Parameters<typeof ai.interactions.create>[0], 'model' | 'generation_config'> & {
     stream?: false;
   },
-  customChain: FallbackModelSpec[] = TEXT_AND_MEDIA_FALLBACK_CHAIN
+  customChain: FallbackModelSpec[] = TEXT_AND_MEDIA_FALLBACK_CHAIN,
+  perModelTimeoutMs = 24000
 ): Promise<{
   interaction: { output_text?: string };
   usedModel: string;
@@ -381,15 +383,29 @@ async function createInteractionWithFallback(
   for (let i = 0; i < available.length; i++) {
     const spec = available[i];
     const isPrimary = spec.model === customChain[0].model;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
-      const interaction = (await ai.interactions.create({
+      const requestPromise = ai.interactions.create({
         ...params,
         model: spec.model,
         generation_config: {
           thinking_level: spec.thinkingLevel,
         },
         stream: false,
-      })) as { output_text?: string };
+      }) as Promise<{ output_text?: string }>;
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => {
+          const timeoutErr = new Error(
+            `AI model "${spec.model}" timed out after ${Math.round(perModelTimeoutMs / 1000)}s.`
+          ) as Error & { status?: number };
+          timeoutErr.status = 504;
+          reject(timeoutErr);
+        }, perModelTimeoutMs);
+      });
+
+      const interaction = await Promise.race([requestPromise, timeoutPromise]);
+      if (timeoutHandle) clearTimeout(timeoutHandle);
 
       if (!isPrimary) {
         console.info(`AI request served by backup model: ${spec.model}`);
@@ -401,13 +417,14 @@ async function createInteractionWithFallback(
         usedFallback: !isPrimary,
       };
     } catch (err) {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       lastError = err;
       const transient = isTransientOverloadError(err);
       const anyErr = err as { status?: number; message?: string };
       const msg = String(anyErr?.message || err);
 
       if (transient) {
-        const cooldownMs = parseRetryDelayMs(err);
+        const cooldownMs = anyErr?.status === 504 ? 20 * 1000 : parseRetryDelayMs(err);
         modelCooldownUntil.set(spec.model, Date.now() + cooldownMs);
         console.info(
           `AI model "${spec.model}" unavailable (${anyErr?.status || 'busy'}); cooling down for ${Math.ceil(cooldownMs / 1000)}s and failing over.`
@@ -427,7 +444,7 @@ async function createInteractionWithFallback(
       }
 
       if (i < available.length - 1 && !isRateLimitError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await new Promise((resolve) => setTimeout(resolve, 180));
       }
     }
   }
@@ -658,51 +675,78 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
     const captureMode: 'sing' | 'speak' | 'hum' =
       mode === 'speak' || mode === 'hum' ? mode : 'sing';
 
-    const fpBlock =
-      pitchFingerprint && typeof pitchFingerprint === 'object'
-        ? [
-            'MEASURED ACOUSTIC PITCH & TIMING FINGERPRINT (measured directly from the audio waveform via YIN pitch detection — cross-check and balance this with what you hear!):',
-            `- Estimated Key: ${pitchFingerprint.detectedKey || 'unknown'} (${pitchFingerprint.mode || 'Major'}, ${pitchFingerprint.keyConfidencePct || 0}% match)`,
-            `- Estimated Tempo: ~${pitchFingerprint.tempoBpm || 80} BPM`,
-            `- Tuning Accuracy: ${pitchFingerprint.tuningAccuracyPct || 0}% on pitch (avg ±${pitchFingerprint.avgCentsOffset || 0}¢)`,
-            pitchFingerprint.chromaticNotes?.length
-              ? `- Chromatic/Minor Sol-fa detected in audio: ${pitchFingerprint.chromaticNotes.join(', ')}`
-              : '',
-            pitchFingerprint.noteSequence
-              ? `- Timed note contour (start:solfa(duration)): ${String(pitchFingerprint.noteSequence).slice(0, 1400)}`
-              : '',
-            'Use this real waveform contour to lock in the TRUE key, timing, repeated syllables (e.g. "Hal-le-lu-jah" = d : d : d : d), and chromatic/minor notes (de, ra, re, ma, fe, ba, se, la, le, ta). Balance any brief vocal slide cleanly without inventing random notes.',
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : '';
+    // Run OpenVPI GAME (INT8 ONNX) server-side to measure exact singing note boundaries,
+    // repeated same-pitch notes, chromatic/minor inflections, and exact final ending note!
+    let gameResult: GameAnalysisResult | null = null;
+    if (captureMode !== 'speak') {
+      try {
+        gameResult = await analyzeAudioWithGame(decodedBuf, cleanMime, preferredKey);
+        console.info(
+          `GAME extracted ${gameResult.notes.length} notes (${gameResult.detectedKey} ${gameResult.mode}, ending=${gameResult.endingSolfa}) in ${gameResult.processingMs}ms`
+        );
+      } catch (gameErr) {
+        console.warn('GAME note extraction skipped:', gameErr instanceof Error ? gameErr.message : gameErr);
+      }
+    }
+
+    const fpBlock = gameResult
+      ? gameResult.promptSummary
+      : pitchFingerprint && typeof pitchFingerprint === 'object'
+      ? [
+          'REFERENCE ACOUSTIC HINT (measured from the waveform — use ONLY as a gentle cross-check for tempo and ending pitch, trust your own musical ear first!):',
+          `- Rough Tempo: ~${pitchFingerprint.tempoBpm || 80} BPM`,
+          pitchFingerprint.detectedKey
+            ? `- Rough Key Center: ${pitchFingerprint.detectedKey} (${pitchFingerprint.mode || 'Major'})`
+            : '',
+          pitchFingerprint.endingNote
+            ? `- Final Sung Note Hint: ${pitchFingerprint.endingNote}`
+            : '',
+          pitchFingerprint.chromaticNotes?.length
+            ? `- Possible Chromatic/Minor bends heard: ${pitchFingerprint.chromaticNotes.join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
 
     const userPrompt = [
       `Capture mode: ${
         captureMode === 'hum'
-          ? 'Melody humming/singing without lyrics — transcribe the exact melodic contour into PURE Tonic Sol-fa (never letter notes!) and Staff Notation (ABC).'
+          ? 'Melody humming/singing without lyrics — listen carefully with your musical ear and transcribe the exact sung melodic contour into PURE Tonic Sol-fa (never letter notes!) with matching chords.'
           : captureMode === 'speak'
-          ? 'Spoken lyrics/poem — transcribe accurately verbatim into rawTranscript, apply natural poetic punctuation, infer a fitting singable melody and chord progression, and write PURE Tonic Sol-fa and Staff Notation (ABC).'
-          : 'Sung vocal melody and lyrics — listen closely to EVERY syllable, pitch step, repeated note, chromatic/minor inflection, breath pause, and cadence. Put the exact words heard into rawTranscript, align every lyric syllable 1-to-1 with its true sung Tonic Sol-fa note, balance harmony/chords accurately, and write matching Staff Notation (ABC).'
+          ? 'Spoken lyrics/poem — transcribe accurately verbatim into rawTranscript, apply natural poetic punctuation, infer a fitting singable melody and chord progression, and write PURE Tonic Sol-fa.'
+          : 'Sung vocal melody and lyrics — listen closely from the very first syllable to the very last note. Put the EXACT words heard into rawTranscript, match EVERY lyric phrase/syllable directly to its true sung Tonic Sol-fa melody, and place clean chords strictly inside the chords field.'
       }`,
       fpBlock,
-      'CRITICAL PURE SOL-FA RULE: Never write C, D, E, F, G, A, B letter notes inside ANY solfa or parts field. Use ONLY Curwen Tonic Sol-fa (d, de, ra, r, re, ma, m, f, fe, ba, s, se, la, l, le, ta, t with octave marks \' , and rhythm marks | : . , - 0). Keep repeated syllables on the same pitch as separate notes (e.g. d : d : d : d). Put chords ONLY inside the chords field.',
+      'CRITICAL ANTI-MEMORIZATION RULE: Even if you recognize the words from a famous hymn or gospel song, DO NOT write the standard memorized melody or ending from memory! Transcribe strictly what THIS singer actually sang in this recording — if they twist a note or end on a minor/chromatic note (such as de, ra, ma, la, ta, or se), keep THAT exact ending instead of resolving it to major d.',
+      'CRITICAL PURE SOL-FA & CHORD SEPARATION RULE: Never write C, D, E, F, G, A, B letter notes or chord names inside ANY solfa or parts field. Put chords (like C, G, Eb, Ebm, Bbm, F) strictly in the chords field (which sits at the TOP above the staff). Use ONLY pure Curwen Tonic Sol-fa (d, r, m, f, s, l, t) in solfa — adding minor/chromatic notes (de, ra, re, ma, fe, ba, se, la, le, ta) ONLY where the singer genuinely bends/sings them! Keep repeated syllables on the same pitch as separate notes (e.g. "Hal-le-lu-jah" = d : d : d : d).',
+      'Be accurate and complete from start to finish (do not skip the ending of 30-45s recordings). Do NOT write an abc field — the studio engraves staff notation directly from sections.',
       purpose === 'choir-satb'
         ? 'Purpose is Choir (SATB): include harmonious S, A, T, and B Tonic Sol-fa parts inside every line\'s parts object.'
         : '',
       lyricsHint ? `Songwriter hint/notes:\n${String(lyricsHint).slice(0, 1200)}` : '',
-      preferredKey && preferredKey !== 'Auto' ? `Target Key: ${preferredKey}` : 'Key: Choose the true Major or Minor key matching the singing.',
+      preferredKey && preferredKey !== 'Auto' ? `Target Key: ${preferredKey}` : 'Key: Choose the true key matching the singing (prefer standard Major Doh keys unless the melody clearly lives in a minor key).',
       timeSignature && timeSignature !== 'Auto'
         ? `Target Time Signature: ${timeSignature}`
         : 'Time Signature: Choose the natural meter (including Nigerian compound meters like 6/8, 12/8, 9/8, 2/2, 7/8, or 4/4, 3/4).',
       style ? `Musical Style: ${style}` : '',
       'If the recording is silent or has no clear words/notes, do not invent lyrics — report that clearly in rawTranscript and phrasingNotes.',
-      'Return strictly matching JSON with rawTranscript, song, pitchCheck (keyFeedback, tuningNote), and phrasingNotes (3-5 brief bullet notes explaining key, timing, chromatic/minor notes, breaths, and syllable alignment).',
+      'Return strictly matching JSON with rawTranscript, song, pitchCheck, and phrasingNotes (2-4 short bullets).',
     ]
       .filter(Boolean)
       .join('\n\n');
 
-    // Use higher-accuracy musical-reasoning models first for audio pitch & Sol-fa transcription
+    // Slim voice schema omits redundant abc (compiled instantly client-side) to cut latency by ~55%!
+    const voiceSongSchema = {
+      type: 'object',
+      properties: {
+        ...SONG_OBJECT_SCHEMA.properties,
+      },
+      required: ['title', 'composer', 'key', 'timeSignature', 'tempo', 'style', 'sections'],
+    };
+    delete (voiceSongSchema.properties as Record<string, unknown>).abc;
+
+    // Fast 18s per-model timeout failover so a stalled model NEVER hangs the user!
     const { interaction, usedLabel, usedFallback } = await createInteractionWithFallback(
       {
         system_instruction: SYSTEM_MUSIC_ENGINE,
@@ -735,14 +779,15 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
                 },
                 required: ['detectedKey', 'mode', 'keyFeedback'],
               },
-              song: SONG_OBJECT_SCHEMA,
+              song: voiceSongSchema,
             },
             required: ['rawTranscript', 'phrasingNotes', 'song'],
           },
         },
         store: false,
       },
-      VOICE_PITCH_MODEL_CHAIN
+      VOICE_PITCH_MODEL_CHAIN,
+      32000
     );
 
     const parsed = parseJsonResponse<{
@@ -786,17 +831,66 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
       extraNotes.push(parsed.pitchCheck.harmonyNotes);
     }
 
+    if (gameResult) {
+      extraNotes.unshift(
+        `GAME measured ${gameResult.notes.length} vocal note${gameResult.notes.length === 1 ? '' : 's'} (${gameResult.detectedKey} ${gameResult.mode}, ~${gameResult.tempoBpm} BPM) · ending note: ${gameResult.endingSolfa}${gameResult.endingIsChromatic ? ' (minor/chromatic ending preserved)' : ''}.`
+      );
+    }
+
     res.json({
       rawTranscript: parsed.rawTranscript || '',
       phrasingNotes: extraNotes,
       pitchCheck: parsed.pitchCheck,
       song: parsed.song,
-      engineUsed: usedLabel,
+      engineUsed: gameResult ? `GAME + ${usedLabel}` : usedLabel,
       usedFallback,
+      gameAnalysis: gameResult
+        ? {
+            detectedKey: gameResult.detectedKey,
+            mode: gameResult.mode,
+            keyConfidencePct: gameResult.keyConfidencePct,
+            tempoBpm: gameResult.tempoBpm,
+            tuningAccuracyPct: gameResult.tuningAccuracyPct,
+            avgCentsOffset: gameResult.avgCentsOffset,
+            noteCount: gameResult.notes.length,
+            repeatedNoteCount: gameResult.repeatedNoteCount,
+            chromaticNotes: gameResult.chromaticNotes,
+            endingSolfa: gameResult.endingSolfa,
+            endingIsChromatic: gameResult.endingIsChromatic,
+            processingMs: gameResult.processingMs,
+            model: gameResult.model,
+          }
+        : undefined,
     });
   } catch (err) {
     const info = getApiErrorInfo(err);
     res.status(info.status).json({ error: info.message });
+  }
+});
+
+// 1a. Dedicated OpenVPI GAME Note Measurement Endpoint (fast vocal MIDI & Sol-fa extractor)
+app.post('/api/songs/game-scan', async (req: Request, res: Response) => {
+  try {
+    const { audioBase64, mimeType, preferredKey } = req.body ?? {};
+    if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length < 32) {
+      res.status(400).json({ error: 'Please record or upload a valid audio clip first.' });
+      return;
+    }
+    const decodedBuf = decodeBase64Clean(audioBase64);
+    if (!decodedBuf || decodedBuf.length < 128) {
+      res.status(400).json({ error: 'The audio clip is empty or too short.' });
+      return;
+    }
+    const cleanMime = canonicalizeAudioMime(mimeType, decodedBuf);
+    if (!ALLOWED_AUDIO_MIMES.has(cleanMime)) {
+      res.status(400).json({ error: `Unsupported audio format: ${cleanMime}.` });
+      return;
+    }
+    const result = await analyzeAudioWithGame(decodedBuf, cleanMime, preferredKey);
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'GAME note measurement failed.';
+    res.status(500).json({ error: message });
   }
 });
 

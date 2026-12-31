@@ -75,7 +75,8 @@ export function VoiceScanView({
     song: Song;
   } | null>(null);
   const [previewTranspose, setPreviewTranspose] = useState(0);
-  const [staffSolfaPos, setStaffSolfaPos] = useState<'above' | 'below'>('above');
+  // Default Sol-fa BELOW staff so chords stay cleanly at the TOP and pure Sol-fa stays down below
+  const [staffSolfaPos, setStaffSolfaPos] = useState<'above' | 'below'>('below');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -296,11 +297,11 @@ export function VoiceScanView({
     setEngineNote(null);
     setIsAnalyzing(true);
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 90000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 75000);
 
     try {
-      // 1. Run fast on-device YIN pitch & key analysis FIRST so the online AI can cross-check
-      // the true acoustic pitch, timing, repeated syllables, and minor/chromatic notes.
+      // Gather a compact acoustic hint (rough key, tempo, ending pitch) so Gemini has extra grounding
+      // while listening directly to your full voice recording with its own musical ear.
       let measuredAnalysis: PitchAnalysisSummary | undefined;
       let pitchFingerprint: Record<string, unknown> | undefined;
       try {
@@ -308,29 +309,30 @@ export function VoiceScanView({
           preferredKey,
           timeSignature,
         });
+        const events = dsp.pitchAnalysis.noteEvents;
+        const lastEv = events.length > 0 ? events[events.length - 1] : undefined;
         measuredAnalysis = { ...dsp.pitchAnalysis, source: 'hybrid-online' };
         pitchFingerprint = {
           detectedKey: dsp.pitchAnalysis.detectedKey,
           mode: dsp.pitchAnalysis.mode,
-          keyConfidencePct: dsp.pitchAnalysis.keyConfidencePct,
           tempoBpm: dsp.pitchAnalysis.tempoBpm,
-          tuningAccuracyPct: dsp.pitchAnalysis.tuningAccuracyPct,
-          avgCentsOffset: dsp.pitchAnalysis.avgCentsOffset,
+          endingNote: lastEv ? lastEv.solfa : undefined,
           chromaticNotes: dsp.pitchAnalysis.chromaticNotes,
-          repeatedNoteCount: dsp.pitchAnalysis.repeatedNoteCount,
-          noteSequence: dsp.pitchAnalysis.noteEvents
-            .slice(0, 64)
-            .map((e) => `${e.startSec}s:${e.solfa}(${e.durationSec}s)`)
-            .join(' '),
         };
       } catch {
-        // Proceed with pure audio if clip is speech-only or very soft
+        // Proceed with raw audio directly if clip is speech-only or very soft
       }
 
-      // 2. Re-encode audio to clean 16 kHz mono WAV so container headers are always valid
-      const normalizedWav = await convertAudioBlobToWav16k(audioBlob);
+      // Skip WAV inflation for already-compact MP3/M4A/OGG uploads;
+      // only convert browser WebM/raw captures to 16 kHz mono WAV so headers are always valid.
+      const normalizedMime = normalizeAudioMime(audioMime, audioName);
+      const isAlreadyCompact =
+        ['audio/mpeg', 'audio/mp3', 'audio/m4a', 'audio/aac', 'audio/ogg', 'audio/flac'].includes(
+          normalizedMime
+        ) && audioBlob.size <= 5 * 1024 * 1024;
+      const normalizedWav = isAlreadyCompact ? null : await convertAudioBlobToWav16k(audioBlob);
       const payloadBlob = normalizedWav?.blob || audioBlob;
-      const payloadMime = normalizedWav?.mimeType || normalizeAudioMime(audioMime, audioName);
+      const payloadMime = normalizedWav?.mimeType || normalizedMime;
       const base64 = await blobToBase64(payloadBlob);
 
       const response = await fetch('/api/songs/transcribe-voice', {
@@ -353,7 +355,7 @@ export function VoiceScanView({
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
         throw new Error(
-          `The server returned an unexpected response (${response.status}). Please retry in a moment or use Offline Pitch Scan.`
+          `The server returned an unexpected response (${response.status}).`
         );
       }
 
@@ -365,6 +367,21 @@ export function VoiceScanView({
           detectedKey?: string;
           mode?: 'Major' | 'Minor';
           keyFeedback?: string;
+        };
+        gameAnalysis?: {
+          detectedKey: string;
+          mode: 'Major' | 'Minor';
+          keyConfidencePct: number;
+          tempoBpm: number;
+          tuningAccuracyPct: number;
+          avgCentsOffset: number;
+          noteCount: number;
+          repeatedNoteCount: number;
+          chromaticNotes: string[];
+          endingSolfa: string;
+          endingIsChromatic: boolean;
+          processingMs: number;
+          model: string;
         };
       };
       if (!response.ok) {
@@ -379,7 +396,8 @@ export function VoiceScanView({
         'voice'
       );
 
-      // Final client-side pure Curwen Sol-fa guard & live ABC staff engraving with Sol-fa labels
+      // Final client-side pure Curwen Sol-fa guard & instant local ABC staff engraving
+      // (Chords on TOP, pure Sol-fa cleanly BELOW the staff by default)
       const sanitizedSong: Song = {
         ...hydrated,
         sections: hydrated.sections.map((sec) => ({
@@ -404,7 +422,27 @@ export function VoiceScanView({
         multiVoiceSatb: purpose === 'choir-satb' || purpose === 'hymn',
       });
 
-      const mergedPitch: PitchAnalysisSummary | undefined = measuredAnalysis
+      const mergedPitch: PitchAnalysisSummary | undefined = data.gameAnalysis
+        ? {
+            detectedKey: data.gameAnalysis.detectedKey || sanitizedSong.key,
+            mode: data.gameAnalysis.mode,
+            keyConfidencePct: data.gameAnalysis.keyConfidencePct,
+            tempoBpm: data.gameAnalysis.tempoBpm || sanitizedSong.tempo,
+            tuningAccuracyPct: data.gameAnalysis.tuningAccuracyPct,
+            avgCentsOffset: data.gameAnalysis.avgCentsOffset,
+            noteCount: data.gameAnalysis.noteCount,
+            repeatedNoteCount: data.gameAnalysis.repeatedNoteCount,
+            chromaticNotes: data.gameAnalysis.chromaticNotes,
+            keyFeedback:
+              data.pitchCheck?.keyFeedback ||
+              `GAME measured ${data.gameAnalysis.noteCount} notes in ${data.gameAnalysis.detectedKey} (${data.gameAnalysis.mode}) · final note: ${data.gameAnalysis.endingSolfa}${
+                data.gameAnalysis.endingIsChromatic ? ' (minor/chromatic ending kept)' : ''
+              }.`,
+            driftNotes: measuredAnalysis?.driftNotes || [],
+            noteEvents: measuredAnalysis?.noteEvents || [],
+            source: 'hybrid-online',
+          }
+        : measuredAnalysis
         ? {
             ...measuredAnalysis,
             detectedKey: data.pitchCheck?.detectedKey || sanitizedSong.key || measuredAnalysis.detectedKey,
@@ -421,24 +459,22 @@ export function VoiceScanView({
         pitchAnalysis: mergedPitch,
         song: sanitizedSong,
       });
-      if (data.usedFallback && data.engineUsed) {
-        setEngineNote(`Hybrid pitch + backup model (${data.engineUsed}) completed.`);
-      } else if (data.engineUsed) {
+      if (data.engineUsed) {
         setEngineNote(
-          measuredAnalysis
-            ? `Hybrid Pitch Engine + ${data.engineUsed} balanced your key, timing, and Sol-fa.`
-            : `Transcribed with ${data.engineUsed}.`
+          data.gameAnalysis
+            ? `Measured with OpenVPI GAME (${data.gameAnalysis.noteCount} notes, ending: ${data.gameAnalysis.endingSolfa}) + ${data.engineUsed.replace(/^GAME \+ /, '')}. Chords on top, pure Sol-fa below.`
+            : `Transcribed directly with ${data.engineUsed}${data.usedFallback ? ' (backup)' : ''}. Chords sit at the top; pure Sol-fa sits below the staff.`
         );
       }
       setPreviewTranspose(0);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMessage(
-          'Transcription took too long to respond. Try a shorter clip or use Offline Pitch Scan below.'
+          'Online transcription took too long. Please try again, or use Offline Pitch Scan manually below.'
         );
       } else if (err instanceof TypeError && /fetch/i.test(err.message)) {
         setErrorMessage(
-          'Could not reach the online transcription service. You can run Offline Pitch Scan below immediately without internet.'
+          'Could not reach the online transcription service. You can retry or tap Offline Pitch Scan below.'
         );
       } else {
         setErrorMessage(
@@ -467,8 +503,12 @@ export function VoiceScanView({
         purpose,
         lyricsHint,
       });
+      offline.song.abc = compileSongToAbc(offline.song, {
+        solfaPosition: staffSolfaPos,
+        multiVoiceSatb: purpose === 'choir-satb' || purpose === 'hymn',
+      });
       setResult(offline);
-      setEngineNote('Transcribed directly on your device (Offline Pitch Scan — no AI server needed).');
+      setEngineNote('Transcribed directly on your device (Offline Pitch Scan backup).');
       setPreviewTranspose(0);
     } catch (err) {
       setErrorMessage(
@@ -731,7 +771,7 @@ export function VoiceScanView({
         )}
 
         {engineNote && !errorMessage && (
-          <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-md px-3.5 py-2">
+          <p className="text-sm text-stone-700 bg-stone-50 border border-stone-200 rounded-md px-3.5 py-2">
             {engineNote}
           </p>
         )}
@@ -776,16 +816,16 @@ export function VoiceScanView({
                 <h3 className="text-sm font-semibold text-[#141416]">
                   Key, Pitch &amp; Tuning Check
                 </h3>
-                <span className="text-sm font-medium text-blue-800">
+                <span className="text-xs font-semibold text-blue-800">
                   {result.pitchAnalysis.source === 'hybrid-online'
-                    ? 'Hybrid Waveform + AI Balance'
+                    ? 'OpenVPI GAME + Gemini 3.5 Flash Lite'
                     : 'Offline YIN Pitch Engine'}
                 </span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="rounded-md bg-white border border-stone-200 px-3 py-2">
-                  <div className="text-xs text-stone-600">Detected Key</div>
+                  <div className="text-xs text-stone-600">Current Key (Doh)</div>
                   <div className="text-lg font-bold text-[#141416]">
                     {result.pitchAnalysis.detectedKey}{' '}
                     <span className="text-sm font-medium text-stone-700">
@@ -870,7 +910,7 @@ export function VoiceScanView({
           <div className="space-y-3 border-t border-stone-200 pt-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold tracking-wide text-stone-800 uppercase">
-                Engraved Staff Notation
+                Engraved Staff Notation (Chords on Top · Sol-fa Below)
               </h3>
               <div className="inline-flex rounded-md border border-stone-200 bg-stone-50 p-0.5">
                 {(['above', 'below'] as const).map((pos) => (

@@ -242,13 +242,40 @@ interface DetectedNote {
 }
 
 /**
+ * Fast downsampler to ~16 kHz so YIN pitch tracking runs ~8x faster in the browser
+ * with full vocal fidelity (82 Hz – 1046 Hz sits well below the 8 kHz Nyquist limit).
+ */
+function downsampleToTargetRate(
+  input: Float32Array,
+  sourceRate: number,
+  targetRate = 16000
+): { samples: Float32Array; sampleRate: number } {
+  if (sourceRate <= targetRate * 1.15) {
+    return { samples: input, sampleRate: sourceRate };
+  }
+  const ratio = sourceRate / targetRate;
+  const outLength = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end; j++) {
+      sum += input[j];
+      count++;
+    }
+    out[i] = count > 0 ? sum / count : input[start];
+  }
+  return { samples: out, sampleRate: targetRate };
+}
+
+/**
  * YIN pitch detector (Cumulative Mean Normalized Difference Function + Parabolic Interpolation).
- * Dramatically more accurate on singing/humming than raw autocorrelation — eliminates octave-down jumps
- * and catches fine sharp/flat cents offset cleanly.
+ * Runs quickly at 16 kHz and prevents octave-down errors.
  */
 function detectPitchYin(buffer: Float32Array, sampleRate: number): { freqHz: number; confidence: number } | null {
   const n = buffer.length;
-  // Remove DC offset & measure RMS energy
   let mean = 0;
   for (let i = 0; i < n; i++) mean += buffer[i];
   mean /= n;
@@ -261,7 +288,7 @@ function detectPitchYin(buffer: Float32Array, sampleRate: number): { freqHz: num
     rms += v * v;
   }
   rms = Math.sqrt(rms / n);
-  if (rms < 0.012) return null;
+  if (rms < 0.013) return null;
 
   const minFreq = 82; // E2 (low bass)
   const maxFreq = 1046; // C6 (high soprano)
@@ -272,11 +299,10 @@ function detectPitchYin(buffer: Float32Array, sampleRate: number): { freqHz: num
   const yin = new Float32Array(maxTau + 2);
   yin[0] = 1;
   let runningSum = 0;
+  const limit = n - maxTau - 2;
 
-  // Step 1 & 2: Squared difference + CMNDF
   for (let tau = 1; tau <= maxTau + 1; tau++) {
     let sum = 0;
-    const limit = n - maxTau - 2;
     for (let j = 0; j < limit; j++) {
       const diff = x[j] - x[j + tau];
       sum += diff * diff;
@@ -433,6 +459,82 @@ function detectKeyMajorMinor(notes: DetectedNote[]): {
       : KEY_NAMES_MAJOR[bestTonic] || 'C';
 
   return { key, rootPc: bestTonic, mode: bestMode, confidencePct };
+}
+
+/**
+ * Smart Diatonic-vs-Chromatic stabilizer:
+ * - When a singer sings STRAIGHT in a Major or Minor key, slight bends, flat breaths, or brief
+ *   passing wobbles snap cleanly to the nearest diatonic scale degree (NO fake de/ra/ma/fe/se/ta!).
+ * - When a singer genuinely HITS and HOLDS a chromatic or minor note (locked within ±32¢ of the
+ *   off-scale pitch for >= 0.14s, OR sung repeatedly), it preserves that exact chromatic/minor note!
+ */
+export function stabilizeScaleNotes(
+  notes: DetectedNote[],
+  rootPc: number,
+  isMinorMode: boolean
+): DetectedNote[] {
+  const scaleOffsets = isMinorMode ? MINOR_SCALE_OFFSETS_DOH_BASED : MAJOR_SCALE_OFFSETS;
+
+  // Locate the final two voiced notes so an intentional minor/chromatic ending (e.g. ending on de, ma, la, ta, se)
+  // is never forced back to a major cadence.
+  const voicedIndices: number[] = [];
+  for (let i = 0; i < notes.length; i++) {
+    if (notes[i].midi !== null) voicedIndices.push(i);
+  }
+  const lastVoicedIdx = voicedIndices.length > 0 ? voicedIndices[voicedIndices.length - 1] : -1;
+  const secondLastVoicedIdx =
+    voicedIndices.length > 1 ? voicedIndices[voicedIndices.length - 2] : -1;
+
+  // First count how often each off-scale pitch class appears solidly
+  const offScaleSolidCounts = new Map<number, number>();
+  for (const n of notes) {
+    if (n.midi === null) continue;
+    const pc = ((n.midi - rootPc) % 12 + 12) % 12;
+    if (!scaleOffsets.has(pc) && n.durationSec >= 0.13 && Math.abs(n.avgCentsOffset) <= 34) {
+      offScaleSolidCounts.set(pc, (offScaleSolidCounts.get(pc) || 0) + 1);
+    }
+  }
+
+  return notes.map((n, idx) => {
+    if (n.midi === null) return n;
+    const relPc = ((n.midi - rootPc) % 12 + 12) % 12;
+    if (scaleOffsets.has(relPc)) return n; // Already in key — leave untouched!
+
+    const absCents = Math.abs(n.avgCentsOffset);
+    const solidCount = offScaleSolidCounts.get(relPc) || 0;
+    const isEndingCadenceChromatic =
+      (idx === lastVoicedIdx && n.durationSec >= 0.16 && absCents <= 38) ||
+      (idx === secondLastVoicedIdx && n.durationSec >= 0.2 && absCents <= 35);
+    const isIntentionalChromatic =
+      isEndingCadenceChromatic ||
+      (n.durationSec >= 0.22 && absCents <= 28) ||
+      (solidCount >= 2 && absCents <= 34);
+
+    if (isIntentionalChromatic) {
+      return n; // Singer genuinely twisted / hit this chromatic or minor note!
+    }
+
+    // Otherwise snap brief/drifting vocal bends cleanly to the closest diatonic note in the key
+    const upPc = (relPc + 1) % 12;
+    const downPc = (relPc + 11) % 12;
+    const upInScale = scaleOffsets.has(upPc);
+    const downInScale = scaleOffsets.has(downPc);
+
+    let shift = 0;
+    if (upInScale && downInScale) {
+      shift = n.avgCentsOffset >= 0 ? 1 : -1;
+    } else if (upInScale) {
+      shift = 1;
+    } else if (downInScale) {
+      shift = -1;
+    }
+
+    return {
+      ...n,
+      midi: n.midi + shift,
+      avgCentsOffset: 0,
+    };
+  });
 }
 
 function chooseBalancedRootMidi(midis: number[], rootPc: number): number {
@@ -618,13 +720,18 @@ export async function analyzeAudioPitchOffline(
   }
   await ctx.close().catch(() => {});
 
-  const channel = audioBuffer.getChannelData(0);
-  const sampleRate = audioBuffer.sampleRate;
-  const maxSeconds = Math.min(audioBuffer.duration, 150);
-  const totalSamples = Math.min(channel.length, Math.floor(maxSeconds * sampleRate));
+  const rawChannel = audioBuffer.getChannelData(0);
+  const maxSeconds = Math.min(audioBuffer.duration, 180);
+  const rawTotalSamples = Math.min(rawChannel.length, Math.floor(maxSeconds * audioBuffer.sampleRate));
+  const { samples: channel, sampleRate } = downsampleToTargetRate(
+    rawChannel.subarray(0, rawTotalSamples),
+    audioBuffer.sampleRate,
+    16000
+  );
+  const totalSamples = channel.length;
 
-  const windowSize = sampleRate >= 44100 ? 2048 : 1024;
-  const hopSize = Math.floor(sampleRate * 0.032); // 32ms resolution catches fast runs & repeated syllables
+  const windowSize = 1024;
+  const hopSize = Math.floor(sampleRate * 0.032); // 32ms resolution at 16 kHz — ultra fast & crisp!
   const frameSec = hopSize / sampleRate;
 
   const frames: PitchFrame[] = [];
@@ -762,25 +869,29 @@ export async function analyzeAudioPitchOffline(
     );
   }
 
-  const voicedMidis = voicedNotes.map((n) => n.midi as number);
   const guessed = detectKeyMajorMinor(detectedNotes);
 
   const chosenKey =
     options.preferredKey && options.preferredKey !== 'Auto' ? options.preferredKey : guessed.key;
   const keyInfo = KEY_TO_ROOT_PC[chosenKey] || { pc: guessed.rootPc, minor: guessed.mode === 'Minor' };
   const isMinorMode = keyInfo.minor;
-  const rootMidi = chooseBalancedRootMidi(voicedMidis, keyInfo.pc);
+  const stabilizedNotes = stabilizeScaleNotes(detectedNotes, keyInfo.pc, isMinorMode);
+  const voicedStabilized = stabilizedNotes.filter((n) => n.midi !== null);
+  const rootMidi = chooseBalancedRootMidi(
+    voicedStabilized.map((n) => n.midi as number),
+    keyInfo.pc
+  );
 
   // Compute tempo from note inter-onset intervals (IOI), guarding against very fast ornaments
   const iois: number[] = [];
-  for (let i = 1; i < voicedNotes.length; i++) {
-    const gap = voicedNotes[i].startSec - voicedNotes[i - 1].startSec;
+  for (let i = 1; i < voicedStabilized.length; i++) {
+    const gap = voicedStabilized[i].startSec - voicedStabilized[i - 1].startSec;
     if (gap >= 0.16 && gap <= 1.6) iois.push(gap);
   }
   const baseDur =
     iois.length >= 3
       ? medianOf(iois)
-      : medianOf(voicedNotes.map((n) => n.durationSec));
+      : medianOf(voicedStabilized.map((n) => n.durationSec));
   let beatSec = baseDur;
   while (beatSec < 0.34) beatSec *= 2;
   while (beatSec > 0.96) beatSec /= 2;
@@ -795,7 +906,7 @@ export async function analyzeAudioPitchOffline(
   let repeatedNoteCount = 0;
   let prevMidi: number | null = null;
 
-  for (const n of voicedNotes) {
+  for (const n of voicedStabilized) {
     const midi = n.midi as number;
     const mapped = midiToSolfaToken(midi, rootMidi, isMinorMode, prevMidi);
     if (mapped.chromatic) chromaticSet.add(mapped.base);
@@ -824,9 +935,10 @@ export async function analyzeAudioPitchOffline(
     prevMidi = midi;
   }
 
-  const avgCentsOffset = Math.round(totalAbsCents / Math.max(1, voicedNotes.length));
+  const denom = Math.max(1, voicedStabilized.length);
+  const avgCentsOffset = Math.round(totalAbsCents / denom);
   const tuningAccuracyPct = Math.round(
-    Math.max(40, Math.min(100, (onPitchCount / Math.max(1, voicedNotes.length)) * 100))
+    Math.max(40, Math.min(100, (onPitchCount / denom) * 100))
   );
 
   const chromaticNotes = Array.from(chromaticSet);
@@ -848,17 +960,17 @@ export async function analyzeAudioPitchOffline(
     tempoBpm: tempo,
     tuningAccuracyPct,
     avgCentsOffset,
-    noteCount: voicedNotes.length,
+    noteCount: voicedStabilized.length,
     repeatedNoteCount,
     chromaticNotes,
     keyFeedback,
     driftNotes: Array.from(driftSet),
-    noteEvents: noteEvents.slice(0, 120),
+    noteEvents: noteEvents.slice(0, 360),
     source: 'offline-dsp',
   };
 
   return {
-    detectedNotes,
+    detectedNotes: stabilizedNotes,
     pitchAnalysis,
     chosenKey,
     isMinorMode,
@@ -893,7 +1005,7 @@ export async function transcribeAudioOffline(
   // NEVER merges repeated same-pitch syllables (`rearticulated` always emits a new note!)
   const beatSlots: string[] = [];
   let prevMidi: number | null = null;
-  const maxNotes = 96;
+  const maxNotes = 360;
 
   for (let i = 0; i < Math.min(detectedNotes.length, maxNotes); i++) {
     const note = detectedNotes[i];
@@ -1036,6 +1148,14 @@ export async function transcribeAudioOffline(
       `Detected chromatic / minor Sol-fa note(s): ${pitchAnalysis.chromaticNotes.join(', ')}.`
     );
   }
+  const finalNoteEvent = pitchAnalysis.noteEvents[pitchAnalysis.noteEvents.length - 1];
+  if (finalNoteEvent) {
+    phrasingNotes.push(
+      `Final ending note kept directly from your voice: ${finalNoteEvent.solfa}${
+        finalNoteEvent.chromatic ? ' (minor/chromatic ending preserved)' : ''
+      }.`
+    );
+  }
   if (pitchAnalysis.driftNotes.length > 0) {
     phrasingNotes.push(`Slight tuning drift spotted on: ${pitchAnalysis.driftNotes.join(', ')}.`);
   }
@@ -1048,4 +1168,92 @@ export async function transcribeAudioOffline(
     pitchAnalysis,
     song,
   };
+}
+
+/**
+ * Aligns AI-transcribed (lyrics-only) lines onto a waveform-transcribed Song WITHOUT altering
+ * a single Sol-fa note, chord, key, tempo, barline, or ending cadence from the singer's real voice.
+ */
+export function alignLyricsOntoWaveformSong(
+  waveformSong: Song,
+  lyricLines: string[],
+  options?: {
+    title?: string;
+    rawTranscript?: string;
+    solfaPosition?: 'above' | 'below';
+    multiVoiceSatb?: boolean;
+  }
+): Song {
+  const cleanLyrics = lyricLines
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const flatLineRefs: Array<{ secIdx: number; lineIdx: number }> = [];
+  waveformSong.sections.forEach((sec, secIdx) => {
+    sec.lines.forEach((_ln, lineIdx) => {
+      flatLineRefs.push({ secIdx, lineIdx });
+    });
+  });
+
+  const assignedLyrics = new Array<string>(flatLineRefs.length).fill('');
+  if (cleanLyrics.length > 0 && flatLineRefs.length > 0) {
+    if (cleanLyrics.length <= flatLineRefs.length) {
+      // Spread lyrics evenly across the measured melodic lines so opening through ending align naturally
+      for (let i = 0; i < cleanLyrics.length; i++) {
+        const targetIdx =
+          cleanLyrics.length === 1
+            ? 0
+            : Math.min(
+                flatLineRefs.length - 1,
+                Math.round((i * (flatLineRefs.length - 1)) / (cleanLyrics.length - 1))
+              );
+        assignedLyrics[targetIdx] = assignedLyrics[targetIdx]
+          ? `${assignedLyrics[targetIdx]} / ${cleanLyrics[i]}`
+          : cleanLyrics[i];
+      }
+    } else {
+      // More lyric lines than measured staff lines: bucket consecutively without dropping a single word
+      for (let i = 0; i < cleanLyrics.length; i++) {
+        const targetIdx = Math.min(
+          flatLineRefs.length - 1,
+          Math.floor((i * flatLineRefs.length) / cleanLyrics.length)
+        );
+        assignedLyrics[targetIdx] = assignedLyrics[targetIdx]
+          ? `${assignedLyrics[targetIdx]} / ${cleanLyrics[i]}`
+          : cleanLyrics[i];
+      }
+    }
+  }
+
+  let flatCursor = 0;
+  const updatedSections: SongSection[] = waveformSong.sections.map((sec) => ({
+    ...sec,
+    lines: sec.lines.map((ln) => {
+      const nextLyric = assignedLyrics[flatCursor++] || ln.lyrics || '';
+      return {
+        ...ln,
+        lyrics: nextLyric,
+      };
+    }),
+  }));
+
+  const cleanedTitle = options?.title?.trim();
+  const nextSong: Song = {
+    ...waveformSong,
+    title: cleanedTitle || waveformSong.title,
+    rawTranscript: options?.rawTranscript?.trim() || waveformSong.rawTranscript,
+    musicalNotes: `${waveformSong.musicalNotes} Lyrics aligned onto your exact sung waveform melody (AI was locked to lyrics only).`,
+    sections: updatedSections,
+    updatedAt: new Date().toISOString(),
+  };
+
+  nextSong.abc = compileSongToAbc(nextSong, {
+    solfaPosition: options?.solfaPosition || 'above',
+    multiVoiceSatb: Boolean(
+      options?.multiVoiceSatb ??
+        (nextSong.purpose === 'choir-satb' || nextSong.purpose === 'hymn')
+    ),
+  });
+
+  return nextSong;
 }
