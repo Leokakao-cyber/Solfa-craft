@@ -40,7 +40,7 @@ export interface SongSection {
   lines: SongLine[];
 }
 
-export type PlaybackStyle = 'ballad' | 'rhythmic' | 'arpeggio' | 'hymn' | 'highlife' | 'afro-gospel';
+export type PlaybackStyle = 'ballad' | 'rhythmic' | 'arpeggio' | 'hymn';
 
 export interface PlaybackArrangement {
   pianoStyle: PlaybackStyle;
@@ -72,41 +72,14 @@ export interface Song {
   updatedAt: string;
 }
 
-export type AppView = 'studio' | 'voice' | 'scan' | 'songbook';
+export type AppView = 'home' | 'studio' | 'voice' | 'scan' | 'songbook';
 
 export type NotationDisplayMode = 'dual' | 'solfa' | 'staff';
-
-export interface PitchNoteEvent {
-  solfa: string;
-  midi: number;
-  startSec: number;
-  durationSec: number;
-  centsOffset: number; // negative = flat, positive = sharp
-  inScale: boolean;
-  chromatic?: boolean;
-}
-
-export interface PitchAnalysisSummary {
-  detectedKey: string;
-  mode: 'Major' | 'Minor';
-  keyConfidencePct: number;
-  tempoBpm: number;
-  tuningAccuracyPct: number;
-  avgCentsOffset: number;
-  noteCount: number;
-  repeatedNoteCount: number;
-  chromaticNotes: string[];
-  keyFeedback: string;
-  driftNotes: string[];
-  noteEvents: PitchNoteEvent[];
-  source: 'offline-dsp' | 'hybrid-online';
-}
 
 export interface VoiceTranscriptionResponse {
   rawTranscript: string;
   song: Omit<Song, 'id' | 'createdAt' | 'updatedAt' | 'source'>;
   phrasingNotes: string[];
-  pitchAnalysis?: PitchAnalysisSummary;
 }
 
 export interface PageAlignmentEntry {
@@ -116,21 +89,11 @@ export interface PageAlignmentEntry {
   extractedSummary: string;
 }
 
-export interface BalanceReviewItem {
-  location: string;
-  originalIssue: string;
-  intendedMeaning: string;
-  balancedFix: string;
-}
-
 export interface MultiPageScanResponse {
   song: Omit<Song, 'id' | 'createdAt' | 'updatedAt' | 'source'>;
   pageOrder: PageAlignmentEntry[];
   alignmentNotes: string[];
   completenessCheck: string;
-  balanceReview?: BalanceReviewItem[];
-  engineUsed?: string;
-  usedFallback?: boolean;
 }
 
 export interface RefineSongResponse {

@@ -1,90 +1,50 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
-import { ArrowUp, Menu } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Bell, LogIn, UserCheck } from 'lucide-react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
 import type { AppView, ScriptSetupConfig, Song, SongSection } from './types/song';
 import { SAMPLE_SONGS } from './lib/sampleSongs';
 import { createId } from './lib/musicUtils';
 import { getPurposeMeta } from './lib/solfaRules';
+import { auth, type UserProfile } from './lib/firebase';
+import { INITIAL_NOTIFICATIONS, type SolfaNotification } from './lib/notificationsData';
+import { HomeLandingView } from './components/HomeLandingView';
 import { StudioView } from './components/StudioView';
 import { VoiceScanView } from './components/VoiceScanView';
-import {
-  AppDrawer,
-  type StudioMenuActions,
-  type StudioMenuSnapshot,
-} from './components/AppDrawer';
-import { OfflineIndicator } from './components/PWAInstallButton';
-
-function lazyWithRetry<T extends ComponentType<any>>(
-  factory: () => Promise<{ default: T }>
-) {
-  return lazy(async () => {
-    try {
-      return await factory();
-    } catch {
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-      return await factory();
-    }
-  });
-}
-
-class ViewErrorBoundary extends Component<
-  { children: ReactNode; resetKey: string },
-  { hasError: boolean }
-> {
-  state = { hasError: false };
-
-  static getDerivedStateFromError(): { hasError: boolean } {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('View failed to load:', error, info);
-  }
-
-  componentDidUpdate(prevProps: { resetKey: string }) {
-    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
-      this.setState({ hasError: false });
-    }
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
-        <div className="rounded-xl border border-stone-200 bg-white px-6 py-10 text-center space-y-3">
-          <p className="text-sm font-medium text-[#141416]">
-            This view could not finish loading.
-          </p>
-          <p className="text-xs text-stone-600">
-            The app may have just updated. Reload the page or try opening the view again.
-          </p>
-          <button
-            type="button"
-            onClick={() => window.location.reload()}
-            className="inline-flex items-center px-4 py-2 text-xs font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors cursor-pointer"
-          >
-            Reload App
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
-
-const ImageAlignView = lazyWithRetry(() =>
-  import('./components/ImageAlignView').then((m) => ({ default: m.ImageAlignView }))
-);
-const SongbookView = lazyWithRetry(() =>
-  import('./components/SongbookView').then((m) => ({ default: m.SongbookView }))
-);
-const ExportModal = lazyWithRetry(() =>
-  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
-);
-const ScriptSetupModal = lazyWithRetry(() =>
-  import('./components/ScriptSetupModal').then((m) => ({ default: m.ScriptSetupModal }))
-);
+import { ImageAlignView } from './components/ImageAlignView';
+import { SongbookView } from './components/SongbookView';
+import { ExportModal } from './components/ExportModal';
+import { ScriptSetupModal } from './components/ScriptSetupModal';
+import { TourGuideModal } from './components/TourGuideModal';
+import { NotificationsModal } from './components/NotificationsModal';
 
 const STORAGE_KEY_SONGS = 'solfacraft.songs.v1';
 const STORAGE_KEY_ACTIVE = 'solfacraft.activeSongId.v1';
+const STORAGE_KEY_USER = 'solfacraft.user.v1';
+const STORAGE_KEY_TOUR_SEEN = 'solfacraft.tourSeen.v1';
+const STORAGE_KEY_NOTIFS = 'solfacraft.notifications.v1';
+
+function loadInitialUser(): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_USER);
+    if (raw) return JSON.parse(raw) as UserProfile;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function loadInitialNotifications(): SolfaNotification[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_NOTIFS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as SolfaNotification[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return INITIAL_NOTIFICATIONS;
+}
 
 function loadInitialSongs(): Song[] {
   try {
@@ -167,8 +127,17 @@ function buildSongFromSetup(config: ScriptSetupConfig): Song {
   };
 }
 
+const NAV_ITEMS: Array<{ id: AppView; label: string }> = [
+  { id: 'home', label: 'Home' },
+  { id: 'studio', label: 'Studio' },
+  { id: 'voice', label: 'Voice Scan' },
+  { id: 'scan', label: 'Image Align' },
+  { id: 'songbook', label: 'Songbook' },
+];
+
 export default function App() {
-  const [view, setView] = useState<AppView>('studio');
+  const [user, setUser] = useState<UserProfile | null>(loadInitialUser);
+  const [view, setView] = useState<AppView>('home');
   const [songs, setSongs] = useState<Song[]>(loadInitialSongs);
   const [activeSongId, setActiveSongId] = useState<string>(() => {
     try {
@@ -182,59 +151,96 @@ export default function App() {
   const [transpose, setTranspose] = useState(0);
   const [exportTarget, setExportTarget] = useState<Song | null>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [showScrollButton, setShowScrollButton] = useState(false);
-  const [studioSnapshot, setStudioSnapshot] = useState<StudioMenuSnapshot | null>(null);
-  const studioActionsRef = useRef<StudioMenuActions | null>(null);
-
-  useEffect(() => {
-    const onScroll = () => {
-      setShowScrollButton(window.scrollY > 140);
-    };
-    onScroll();
-    window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
-  }, []);
-
-  const handleRegisterStudioMenu = useCallback(
-    (snapshot: StudioMenuSnapshot, actions: StudioMenuActions) => {
-      setStudioSnapshot(snapshot);
-      studioActionsRef.current = actions;
-    },
-    []
-  );
+  const [notifications, setNotifications] = useState<SolfaNotification[]>(loadInitialNotifications);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [showTourGuide, setShowTourGuide] = useState(false);
 
   const activeSong = songs.find((s) => s.id === activeSongId) || songs[0] || SAMPLE_SONGS[0];
-
-  const songsRef = useRef<Song[]>(songs);
-  songsRef.current = songs;
+  const unreadCount = notifications.filter((n) => !n.read).length;
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_KEY_SONGS, JSON.stringify(songsRef.current));
-      } catch {
-        // ignore quota errors
+    if (!auth) return;
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (fbUser) {
+        setUser({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName || (fbUser.isAnonymous ? 'Guest Musician' : fbUser.email?.split('@')[0] || 'Musician'),
+          isAnonymous: fbUser.isAnonymous,
+          photoURL: fbUser.photoURL,
+        });
       }
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [songs]);
-
-  useEffect(() => {
-    const flushSongs = () => {
-      try {
-        localStorage.setItem(STORAGE_KEY_SONGS, JSON.stringify(songsRef.current));
-      } catch {
-        // ignore quota errors
-      }
-    };
-    window.addEventListener('beforeunload', flushSongs);
-    document.addEventListener('visibilitychange', flushSongs);
-    return () => {
-      window.removeEventListener('beforeunload', flushSongs);
-      document.removeEventListener('visibilitychange', flushSongs);
-    };
+    });
+    return () => unsub();
   }, []);
+
+  useEffect(() => {
+    try {
+      if (user) {
+        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
+      } else {
+        localStorage.removeItem(STORAGE_KEY_USER);
+      }
+    } catch {
+      // ignore
+    }
+  }, [user]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(notifications));
+    } catch {
+      // ignore
+    }
+  }, [notifications]);
+
+  const navigateToView = (target: AppView) => {
+    if (target !== 'home' && !user) {
+      setView('home');
+      setTimeout(() => {
+        document.getElementById('auth-section')?.scrollIntoView({ behavior: 'smooth' });
+      }, 50);
+      return;
+    }
+    setView(target);
+  };
+
+  const handleUserLogin = (profile: UserProfile) => {
+    setUser(profile);
+    try {
+      const seen = localStorage.getItem(STORAGE_KEY_TOUR_SEEN);
+      if (!seen) {
+        setShowTourGuide(true);
+        localStorage.setItem(STORAGE_KEY_TOUR_SEEN, '1');
+      } else {
+        setView('studio');
+      }
+    } catch {
+      setView('studio');
+    }
+  };
+
+  const handleUserLogout = async () => {
+    try {
+      if (auth) await signOut(auth);
+    } catch {
+      // ignore sign-out errors
+    }
+    setUser(null);
+    setView('home');
+  };
+
+  const handleMarkAllRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_SONGS, JSON.stringify(songs));
+    } catch {
+      // ignore quota errors
+    }
+  }, [songs]);
 
   useEffect(() => {
     try {
@@ -279,18 +285,6 @@ export default function App() {
     setView('studio');
   };
 
-  const handleReplaceActiveSong = (incoming: Song) => {
-    const updated: Song = {
-      ...incoming,
-      id: activeSong.id,
-      createdAt: activeSong.createdAt,
-      updatedAt: new Date().toISOString(),
-    };
-    handleUpdateSong(updated);
-    setTranspose(0);
-    setView('studio');
-  };
-
   const handleDuplicateSong = (songId: string) => {
     const original = songs.find((s) => s.id === songId);
     if (!original) return;
@@ -327,39 +321,121 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F6F4] text-[#141416]">
-      {/* Clean Static Top Bar (scroll floating button takes over when scrolling) */}
-      <header className="bg-[#F6F6F4] border-b border-stone-200 no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-4">
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-40 bg-[#F6F6F4]/95 backdrop-blur border-b border-stone-200 no-print">
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-4 md:gap-8">
           <button
             type="button"
-            onClick={() => setView('studio')}
-            className="font-display text-2xl font-semibold tracking-tight text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => setView('home')}
+            className="font-display text-xl font-semibold tracking-tight text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
           >
             SolfaCraft
           </button>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <nav
+            aria-label="Primary navigation"
+            className="hidden md:flex items-center gap-6 text-sm font-medium"
+          >
+            {NAV_ITEMS.map((item) => {
+              const active = view === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigateToView(item.id)}
+                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'border-blue-700 text-[#141416]'
+                      : 'border-transparent text-stone-600 hover:text-[#141416]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowNotifications(true)}
+              aria-label="Notifications and updates"
+              className="relative p-2 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-blue-700 text-white text-[10px] font-bold flex items-center justify-center">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+
+            {user ? (
+              <button
+                type="button"
+                onClick={() => setView('home')}
+                title={user.displayName || user.email || 'Account'}
+                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
+                <span className="max-w-[90px] truncate">{user.displayName || 'Account'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => navigateToView('studio')}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Sign In
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setExportTarget(activeSong)}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-4 py-2 text-xs font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Export Score
             </button>
-            <button
-              type="button"
-              onClick={() => setMenuOpen(true)}
-              aria-label="Open menu"
-              aria-expanded={menuOpen}
-              className="w-10 h-10 inline-flex items-center justify-center rounded-lg border border-stone-300 bg-white text-[#141416] hover:bg-stone-100 transition-colors shrink-0 cursor-pointer"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
           </div>
         </div>
+
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden flex items-center gap-4 px-5 py-2 border-t border-stone-200 overflow-x-auto text-xs font-medium"
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => navigateToView(item.id)}
+                className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'border-blue-700 text-[#141416]'
+                    : 'border-transparent text-stone-600'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
-      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-6 md:py-8">
+      <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-7 md:py-9">
+        {view === 'home' && (
+          <HomeLandingView
+            user={user}
+            onEnterStudio={() => navigateToView('studio')}
+            onStartTour={() => setShowTourGuide(true)}
+            onUserLogin={handleUserLogin}
+            onUserLogout={handleUserLogout}
+          />
+        )}
+
         {view === 'studio' && (
           <StudioView
             song={activeSong}
@@ -367,7 +443,6 @@ export default function App() {
             onTransposeChange={setTranspose}
             onUpdateSong={handleUpdateSong}
             onOpenNewScriptWizard={() => setShowSetupWizard(true)}
-            onRegisterMenu={handleRegisterStudioMenu}
           />
         )}
 
@@ -379,121 +454,71 @@ export default function App() {
           />
         )}
 
-        <ViewErrorBoundary resetKey={view}>
-          <Suspense
-            fallback={
-              <div className="rounded-xl border border-stone-200 bg-white px-6 py-12 text-center text-sm text-stone-500">
-                Loading workspace...
-              </div>
-            }
-          >
-            {view === 'scan' && (
-              <ImageAlignView
-                currentSong={activeSong}
-                onUseSong={handleAddAndOpenSong}
-                onAppendSections={handleAppendSections}
-                onReplaceCurrentSong={handleReplaceActiveSong}
-                onExportSong={(song) => setExportTarget(song)}
-                onOpenVoiceScan={() => setView('voice')}
-              />
-            )}
+        {view === 'scan' && (
+          <ImageAlignView
+            onUseSong={handleAddAndOpenSong}
+            onExportSong={(song) => setExportTarget(song)}
+          />
+        )}
 
-            {view === 'songbook' && (
-              <SongbookView
-                songs={songs}
-                activeSongId={activeSong.id}
-                onOpenSong={(id) => {
-                  setActiveSongId(id);
-                  setTranspose(0);
-                  setView('studio');
-                }}
-                onDuplicateSong={handleDuplicateSong}
-                onDeleteSong={handleDeleteSong}
-                onExportSong={(id) => {
-                  const found = songs.find((s) => s.id === id);
-                  if (found) setExportTarget(found);
-                }}
-                onCreateBlank={() => setShowSetupWizard(true)}
-              />
-            )}
-          </Suspense>
-        </ViewErrorBoundary>
+        {view === 'songbook' && (
+          <SongbookView
+            songs={songs}
+            activeSongId={activeSong.id}
+            onOpenSong={(id) => {
+              setActiveSongId(id);
+              setTranspose(0);
+              setView('studio');
+            }}
+            onDuplicateSong={handleDuplicateSong}
+            onDeleteSong={handleDeleteSong}
+            onExportSong={(id) => {
+              const found = songs.find((s) => s.id === id);
+              if (found) setExportTarget(found);
+            }}
+            onCreateBlank={() => setShowSetupWizard(true)}
+          />
+        )}
       </main>
 
       <footer className="border-t border-stone-200 bg-[#F6F6F4] no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-6 flex flex-wrap items-center justify-between gap-3 text-sm text-stone-700">
-          <span className="font-medium">A production of Kakaos©</span>
-          <span className="text-xs text-stone-600">
-            Pitch &amp; note extraction by{' '}
-            <a
-              href="https://github.com/openvpi/GAME"
-              target="_blank"
-              rel="noreferrer"
-              className="underline hover:text-[#141416]"
-            >
-              OpenVPI GAME
-            </a>
-          </span>
-          <span>We build things worth interacting with</span>
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-5 flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500">
+          <span>SolfaCraft · Tonic Sol-fa, SATB &amp; Staff Notation Studio</span>
+          <span>Scripts save automatically on this device · Export anytime to PDF or Word</span>
         </div>
       </footer>
 
-      <OfflineIndicator />
-
-      {/* Floating Scroll & Hamburger Button — appears only when scrolling */}
-      {showScrollButton && !menuOpen && (
-        <div className="fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-full border border-stone-300 bg-white/95 backdrop-blur p-1.5 shadow-lg no-print">
-          <button
-            type="button"
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
-            aria-label="Scroll to top"
-            title="Back to top"
-            className="w-10 h-10 inline-flex items-center justify-center rounded-full text-stone-800 hover:bg-stone-100 transition-colors cursor-pointer"
-          >
-            <ArrowUp className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setMenuOpen(true)}
-            aria-label="Open menu"
-            title="Open menu"
-            className="inline-flex items-center gap-2 px-4 h-10 rounded-full bg-[#141416] text-white text-sm font-medium hover:bg-[#27272A] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Menu className="w-4 h-4" />
-            Menu
-          </button>
-        </div>
-      )}
-
-      <AppDrawer
-        open={menuOpen}
-        onClose={() => setMenuOpen(false)}
-        view={view}
-        onSelectView={setView}
-        onNewScript={() => setShowSetupWizard(true)}
-        onExportScore={() => setExportTarget(activeSong)}
-        studioSnapshot={studioSnapshot}
-        studioActions={studioActionsRef.current}
-      />
-
       {showSetupWizard && (
-        <Suspense fallback={null}>
-          <ScriptSetupModal
-            onClose={() => setShowSetupWizard(false)}
-            onCreateScript={handleCreateFromWizard}
-          />
-        </Suspense>
+        <ScriptSetupModal
+          onClose={() => setShowSetupWizard(false)}
+          onCreateScript={handleCreateFromWizard}
+        />
       )}
 
       {exportTarget && (
-        <Suspense fallback={null}>
-          <ExportModal
-            song={exportTarget}
-            transpose={exportTarget.id === activeSong.id ? transpose : 0}
-            onClose={() => setExportTarget(null)}
-          />
-        </Suspense>
+        <ExportModal
+          song={exportTarget}
+          transpose={exportTarget.id === activeSong.id ? transpose : 0}
+          onClose={() => setExportTarget(null)}
+        />
       )}
+
+      <TourGuideModal
+        isOpen={showTourGuide}
+        onClose={() => setShowTourGuide(false)}
+        onNavigateToView={(target) => navigateToView(target)}
+      />
+
+      <NotificationsModal
+        isOpen={showNotifications}
+        onClose={() => setShowNotifications(false)}
+        notifications={notifications}
+        onMarkAllAsRead={handleMarkAllRead}
+        onLaunchTour={() => {
+          setShowNotifications(false);
+          setShowTourGuide(true);
+        }}
+      />
     </div>
   );
 }
