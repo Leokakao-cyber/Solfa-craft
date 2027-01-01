@@ -16,7 +16,8 @@ const REQUIRED_FILES = ['config.json', 'encoder.onnx', 'segmenter.onnx', 'estima
 
 const SAMPLE_RATE = 44100;
 const TIMESTEP_SEC = 0.01;
-const MAX_DURATION_SEC = 180;
+const MAX_DURATION_SEC = 92;
+const USER_MAX_DURATION_SEC = 90;
 const CHUNK_SEC = 20;
 const CHUNK_OVERLAP_SEC = 1.0;
 
@@ -166,6 +167,11 @@ async function decodeAudioToFloat32Mono(audioBuf: Buffer, mimeType: string): Pro
     );
     const raw = fs.readFileSync(tmpOut);
     const sampleCount = Math.floor(raw.byteLength / 4);
+    if (sampleCount > SAMPLE_RATE * (USER_MAX_DURATION_SEC + 1.2)) {
+      throw new Error(
+        'Recording is over 90 seconds. Please trim your clip to 90 seconds or shorter and try again.'
+      );
+    }
     const floatArr = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
       floatArr[i] = raw.readFloatLE(i * 4);

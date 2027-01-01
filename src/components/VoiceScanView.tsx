@@ -64,10 +64,24 @@ export function VoiceScanView({
   const [audioName, setAudioName] = useState<string>('');
   const [audioMime, setAudioMime] = useState<string>('audio/webm');
 
+  const MAX_CLIP_SECONDS = 90;
+
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isOfflineAnalyzing, setIsOfflineAnalyzing] = useState(false);
+  const [isGameScanning, setIsGameScanning] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [engineNote, setEngineNote] = useState<string | null>(null);
+  const [gameScanInfo, setGameScanInfo] = useState<{
+    engine: string;
+    model: string;
+    detectedKey: string;
+    mode: string;
+    tempoBpm: number;
+    noteCount: number;
+    endingSolfa: string;
+    solfaSequence: string;
+    processingMs: number;
+  } | null>(null);
   const [result, setResult] = useState<{
     rawTranscript: string;
     phrasingNotes: string[];
@@ -200,6 +214,14 @@ export function VoiceScanView({
       timerRef.current = window.setInterval(() => {
         recordSecondsRef.current += 1;
         setRecordSeconds(recordSecondsRef.current);
+        if (recordSecondsRef.current >= MAX_CLIP_SECONDS) {
+          setEngineNote(
+            'Recording stopped at 90 seconds (the maximum length per take so analysis stays fast and reliable).'
+          );
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+        }
       }, 1000);
 
       // Live Web Audio level bars visualizer
@@ -240,12 +262,27 @@ export function VoiceScanView({
         rafRef.current = requestAnimationFrame(draw);
       };
       draw();
-    } catch {
+    } catch (micErr) {
       cleanupRecordingHandles();
       setIsRecording(false);
-      setErrorMessage(
-        'Microphone access was denied or unavailable. Please allow microphone permissions or upload a voice recording file.'
-      );
+      const errName = micErr instanceof DOMException ? micErr.name : '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setErrorMessage(
+          'Microphone permission is blocked. Allow microphone access in your browser site settings (lock icon), or upload an audio file instead.'
+        );
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setErrorMessage(
+          'No microphone was found on this device. Connect a microphone or upload an audio recording file.'
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setErrorMessage(
+          'Your microphone is currently busy in another app. Close other recording apps and try again.'
+        );
+      } else {
+        setErrorMessage(
+          'Could not start microphone recording. Please check microphone permissions or upload a voice recording file.'
+        );
+      }
     }
   };
 
@@ -259,23 +296,54 @@ export function VoiceScanView({
     }
   };
 
-  const handleUploadFile = (file: File | null) => {
+  const getAudioDurationSec = (url: string): Promise<number | null> =>
+    new Promise((resolve) => {
+      const probe = document.createElement('audio');
+      probe.preload = 'metadata';
+      const done = (val: number | null) => {
+        probe.onloadedmetadata = null;
+        probe.onerror = null;
+        resolve(val);
+      };
+      const timer = window.setTimeout(() => done(null), 2500);
+      probe.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        done(Number.isFinite(probe.duration) ? probe.duration : null);
+      };
+      probe.onerror = () => {
+        window.clearTimeout(timer);
+        done(null);
+      };
+      probe.src = url;
+    });
+
+  const handleUploadFile = async (file: File | null) => {
     if (!file) return;
     if (file.size === 0) {
       setErrorMessage(`"${file.name}" is empty (0 bytes). Please choose a valid audio file.`);
       return;
     }
-    if (file.size > 20 * 1024 * 1024) {
-      setErrorMessage('That audio file is larger than 20 MB. Please trim it or upload a shorter clip.');
+    if (file.size > 18 * 1024 * 1024) {
+      setErrorMessage('That audio file is larger than 18 MB. Please trim it to 90 seconds or shorter.');
+      return;
+    }
+    const objUrl = URL.createObjectURL(file);
+    const dur = await getAudioDurationSec(objUrl);
+    if (dur !== null && dur > MAX_CLIP_SECONDS + 0.5) {
+      URL.revokeObjectURL(objUrl);
+      setErrorMessage(
+        `This recording is ${formatDuration(Math.round(dur))} long. Recordings must be 90 seconds or shorter — please trim it and upload again.`
+      );
       return;
     }
     setErrorMessage(null);
     setResult(null);
+    setGameScanInfo(null);
     if (audioUrl) URL.revokeObjectURL(audioUrl);
     setAudioBlob(file);
     setAudioMime(normalizeAudioMime(file.type, file.name));
     setAudioName(file.name);
-    setAudioUrl(URL.createObjectURL(file));
+    setAudioUrl(objUrl);
   };
 
   const handleClearAudio = () => {
@@ -285,11 +353,92 @@ export function VoiceScanView({
     setAudioName('');
     setRecordSeconds(0);
     setResult(null);
+    setGameScanInfo(null);
+    setEngineNote(null);
+    setErrorMessage(null);
+  };
+
+  const handleGamePitchNotes = async () => {
+    if (!audioBlob) {
+      setErrorMessage('Record your voice or upload an audio file first.');
+      return;
+    }
+    if (!navigator.onLine) {
+      setErrorMessage(
+        'No internet connection. Reconnect to use GAME note measurement, or tap Offline Pitch Scan below.'
+      );
+      return;
+    }
+    setErrorMessage(null);
+    setEngineNote(null);
+    setGameScanInfo(null);
+    setIsGameScanning(true);
+    try {
+      const normalizedMime = normalizeAudioMime(audioMime, audioName);
+      const isAlreadyCompact =
+        ['audio/mpeg', 'audio/mp3', 'audio/m4a', 'audio/aac', 'audio/ogg', 'audio/flac'].includes(
+          normalizedMime
+        ) && audioBlob.size <= 5 * 1024 * 1024;
+      const normalizedWav = isAlreadyCompact ? null : await convertAudioBlobToWav16k(audioBlob);
+      const payloadBlob = normalizedWav?.blob || audioBlob;
+      const payloadMime = normalizedWav?.mimeType || normalizedMime;
+      const base64 = await blobToBase64(payloadBlob);
+
+      const response = await fetch('/api/songs/pitch-notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: base64,
+          mimeType: payloadMime,
+          preferredKey,
+        }),
+      });
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(`Server error (${response.status}) while running GAME.`);
+      }
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || `GAME note measurement failed (${response.status}).`);
+      }
+      setGameScanInfo({
+        engine: data.engine || 'GAME',
+        model: data.model || 'GAME-INT8 (openvpi/GAME)',
+        detectedKey: data.detectedKey || 'C',
+        mode: data.mode || 'Major',
+        tempoBpm: Number(data.tempoBpm || 80),
+        noteCount: Array.isArray(data.notes) ? data.notes.length : 0,
+        endingSolfa: data.endingSolfa || 'd',
+        solfaSequence: data.solfaSequence || '',
+        processingMs: Number(data.processingMs || 0),
+      });
+      setEngineNote(
+        `Engine: ${data.engine || 'GAME'} (${data.model || 'GAME-INT8'}) measured ${Array.isArray(data.notes) ? data.notes.length : 0} notes in ${data.detectedKey} ${data.mode} (ending: ${data.endingSolfa}).`
+      );
+    } catch (err) {
+      if (!navigator.onLine) {
+        setErrorMessage(
+          'No internet connection. Reconnect to reach the server, or tap Offline Pitch Scan below.'
+        );
+      } else {
+        setErrorMessage(
+          err instanceof Error ? err.message : 'GAME note measurement could not be completed.'
+        );
+      }
+    } finally {
+      setIsGameScanning(false);
+    }
   };
 
   const handleAnalyzeAudio = async () => {
     if (!audioBlob) {
       setErrorMessage('Record your voice or upload an audio file first.');
+      return;
+    }
+    if (!navigator.onLine) {
+      setErrorMessage(
+        'No internet connection. Online transcription with GAME + Gemini needs internet — reconnect or tap Offline Pitch Scan below.'
+      );
       return;
     }
 
@@ -361,8 +510,10 @@ export function VoiceScanView({
 
       const data = (await response.json()) as VoiceTranscriptionResponse & {
         error?: string;
+        engine?: string;
         engineUsed?: string;
         usedFallback?: boolean;
+        gameFallbackReason?: string;
         pitchCheck?: {
           detectedKey?: string;
           mode?: 'Major' | 'Minor';
@@ -385,7 +536,7 @@ export function VoiceScanView({
         };
       };
       if (!response.ok) {
-        throw new Error(data.error || 'Voice transcription could not be completed.');
+        throw new Error(data.error || `Server error (${response.status}): voice transcription could not be completed.`);
       }
 
       const hydrated = hydrateSong(
@@ -462,23 +613,29 @@ export function VoiceScanView({
       if (data.engineUsed) {
         setEngineNote(
           data.gameAnalysis
-            ? `Measured with OpenVPI GAME (${data.gameAnalysis.noteCount} notes, ending: ${data.gameAnalysis.endingSolfa}) + ${data.engineUsed.replace(/^GAME \+ /, '')}. Chords on top, pure Sol-fa below.`
-            : `Transcribed directly with ${data.engineUsed}${data.usedFallback ? ' (backup)' : ''}. Chords sit at the top; pure Sol-fa sits below the staff.`
+            ? `Engine: OpenVPI GAME (${data.gameAnalysis.noteCount} notes, ending: ${data.gameAnalysis.endingSolfa}) + ${data.engineUsed.replace(/^GAME \+ /, '')}. Chords on top, pure Sol-fa below.`
+            : data.gameFallbackReason
+            ? `Notice: GAME did not complete (${data.gameFallbackReason}). Fallback used: ${data.engineUsed}.`
+            : `Transcribed with ${data.engineUsed}${data.usedFallback ? ' (backup model)' : ''}. Chords sit at the top; pure Sol-fa sits below the staff.`
         );
       }
       setPreviewTranspose(0);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setErrorMessage(
-          'Online transcription took too long. Please try again, or use Offline Pitch Scan manually below.'
+          'Online transcription took too long to respond. Try a shorter clip under 90 seconds, or use Offline Pitch Scan below.'
+        );
+      } else if (!navigator.onLine) {
+        setErrorMessage(
+          'No internet connection. Check your connection and try again, or tap Offline Pitch Scan below.'
         );
       } else if (err instanceof TypeError && /fetch/i.test(err.message)) {
         setErrorMessage(
-          'Could not reach the online transcription service. You can retry or tap Offline Pitch Scan below.'
+          'Could not reach the SolfaCraft server. Check your internet connection or try again in a moment.'
         );
       } else {
         setErrorMessage(
-          err instanceof Error ? err.message : 'Could not analyze the audio recording.'
+          err instanceof Error ? err.message : 'Server error while analyzing the audio recording.'
         );
       }
     } finally {
@@ -628,11 +785,15 @@ export function VoiceScanView({
                 accept="audio/*"
                 className="hidden"
                 onChange={(e) => {
-                  handleUploadFile(e.target.files?.[0] || null);
+                  void handleUploadFile(e.target.files?.[0] || null);
                   e.target.value = '';
                 }}
               />
             </div>
+
+            <p className="text-xs text-stone-600 text-center">
+              Maximum recording length: 90 seconds (auto-stops cleanly).
+            </p>
 
             {audioUrl && !isRecording && (
               <div className="w-full max-w-2xl flex flex-wrap items-center gap-3 rounded-lg border border-stone-200 bg-white px-4 py-3">
@@ -735,7 +896,7 @@ export function VoiceScanView({
             <button
               type="button"
               onClick={handleOfflineAnalyze}
-              disabled={!audioBlob || isAnalyzing || isOfflineAnalyzing || isRecording}
+              disabled={!audioBlob || isAnalyzing || isOfflineAnalyzing || isGameScanning || isRecording}
               className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-stone-300 bg-white text-stone-800 hover:bg-stone-50 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
               title="Detect sung/hummed notes straight inside your browser with zero online AI wait"
             >
@@ -744,15 +905,54 @@ export function VoiceScanView({
             </button>
             <button
               type="button"
+              onClick={handleGamePitchNotes}
+              disabled={!audioBlob || isAnalyzing || isOfflineAnalyzing || isGameScanning || isRecording}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-900 hover:bg-blue-100 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              title="Measure sung notes directly with OpenVPI GAME on the server (no fallback)"
+            >
+              <Volume2 className="w-4 h-4 text-blue-700" />
+              {isGameScanning ? 'Measuring with GAME...' : 'Measure Notes (GAME)'}
+            </button>
+            <button
+              type="button"
               onClick={handleAnalyzeAudio}
-              disabled={!audioBlob || isAnalyzing || isOfflineAnalyzing || isRecording}
+              disabled={!audioBlob || isAnalyzing || isOfflineAnalyzing || isGameScanning || isRecording}
               className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Wand2 className="w-4 h-4" />
               {isAnalyzing ? 'Transcribing & Notating...' : 'Transcribe to Sol-fa & Staff'}
             </button>
           </div>
+
+          <p className="text-xs text-stone-600 leading-relaxed pt-1 border-t border-stone-100">
+            <strong>Privacy:</strong> Recordings sent for note measurement and transcription are processed online on our server and are not permanently stored. Pitch and note extraction powered by{' '}
+            <a
+              href="https://github.com/openvpi/GAME"
+              target="_blank"
+              rel="noreferrer"
+              className="underline hover:text-[#141416]"
+            >
+              GAME by OpenVPI
+            </a>
+            .
+          </p>
         </div>
+
+        {gameScanInfo && !errorMessage && (
+          <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-4 py-3 text-sm text-stone-800 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#141416]">
+                Engine: {gameScanInfo.engine} ({gameScanInfo.model})
+              </span>
+              <span className="text-xs text-stone-600 tabular-nums">
+                {gameScanInfo.noteCount} notes · {gameScanInfo.detectedKey} {gameScanInfo.mode} · {gameScanInfo.tempoBpm} BPM · ending: <strong>{gameScanInfo.endingSolfa}</strong> · {gameScanInfo.processingMs} ms
+              </span>
+            </div>
+            <pre className="font-mono text-sm font-bold text-blue-900 whitespace-pre-wrap break-words">
+              {gameScanInfo.solfaSequence}
+            </pre>
+          </div>
+        )}
 
         {errorMessage && (
           <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 flex flex-wrap items-center justify-between gap-3">

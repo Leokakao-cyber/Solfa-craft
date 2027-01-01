@@ -21,6 +21,7 @@ import type {
   SectionKind,
 } from '../types/song';
 import type { EnsembleLayers } from '../lib/solfaToAbc';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export const DRAWER_SECTION_KINDS: SectionKind[] = [
   'Intro',
@@ -428,8 +429,11 @@ export function AppDrawer({
           )}
         </div>
 
-        <div className="px-5 py-4 border-t border-stone-200 text-sm font-medium text-stone-700 shrink-0">
-          A production of Kakaos©
+        <div className="px-5 py-4 border-t border-stone-200 space-y-2.5 shrink-0">
+          <PWAInstallButton compact />
+          <div className="text-sm font-medium text-stone-700">
+            A production of Kakaos©
+          </div>
         </div>
       </aside>
     </div>

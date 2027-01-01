@@ -1,29 +1,85 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import { ArrowUp, Menu } from 'lucide-react';
 import type { AppView, ScriptSetupConfig, Song, SongSection } from './types/song';
 import { SAMPLE_SONGS } from './lib/sampleSongs';
 import { createId } from './lib/musicUtils';
 import { getPurposeMeta } from './lib/solfaRules';
 import { StudioView } from './components/StudioView';
+import { VoiceScanView } from './components/VoiceScanView';
 import {
   AppDrawer,
   type StudioMenuActions,
   type StudioMenuSnapshot,
 } from './components/AppDrawer';
+import { OfflineIndicator } from './components/PWAInstallButton';
 
-const VoiceScanView = lazy(() =>
-  import('./components/VoiceScanView').then((m) => ({ default: m.VoiceScanView }))
-);
-const ImageAlignView = lazy(() =>
+function lazyWithRetry<T extends ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch {
+      await new Promise((resolve) => window.setTimeout(resolve, 250));
+      return await factory();
+    }
+  });
+}
+
+class ViewErrorBoundary extends Component<
+  { children: ReactNode; resetKey: string },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('View failed to load:', error, info);
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl border border-stone-200 bg-white px-6 py-10 text-center space-y-3">
+          <p className="text-sm font-medium text-[#141416]">
+            This view could not finish loading.
+          </p>
+          <p className="text-xs text-stone-600">
+            The app may have just updated. Reload the page or try opening the view again.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex items-center px-4 py-2 text-xs font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors cursor-pointer"
+          >
+            Reload App
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const ImageAlignView = lazyWithRetry(() =>
   import('./components/ImageAlignView').then((m) => ({ default: m.ImageAlignView }))
 );
-const SongbookView = lazy(() =>
+const SongbookView = lazyWithRetry(() =>
   import('./components/SongbookView').then((m) => ({ default: m.SongbookView }))
 );
-const ExportModal = lazy(() =>
+const ExportModal = lazyWithRetry(() =>
   import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
 );
-const ScriptSetupModal = lazy(() =>
+const ScriptSetupModal = lazyWithRetry(() =>
   import('./components/ScriptSetupModal').then((m) => ({ default: m.ScriptSetupModal }))
 );
 
@@ -315,59 +371,74 @@ export default function App() {
           />
         )}
 
-        <Suspense
-          fallback={
-            <div className="rounded-xl border border-stone-200 bg-white px-6 py-12 text-center text-sm text-stone-500">
-              Loading workspace...
-            </div>
-          }
-        >
-          {view === 'voice' && (
-            <VoiceScanView
-              currentSongTitle={activeSong.title}
-              onUseSong={handleAddAndOpenSong}
-              onAppendSections={handleAppendSections}
-            />
-          )}
+        {view === 'voice' && (
+          <VoiceScanView
+            currentSongTitle={activeSong.title}
+            onUseSong={handleAddAndOpenSong}
+            onAppendSections={handleAppendSections}
+          />
+        )}
 
-          {view === 'scan' && (
-            <ImageAlignView
-              currentSong={activeSong}
-              onUseSong={handleAddAndOpenSong}
-              onAppendSections={handleAppendSections}
-              onReplaceCurrentSong={handleReplaceActiveSong}
-              onExportSong={(song) => setExportTarget(song)}
-              onOpenVoiceScan={() => setView('voice')}
-            />
-          )}
+        <ViewErrorBoundary resetKey={view}>
+          <Suspense
+            fallback={
+              <div className="rounded-xl border border-stone-200 bg-white px-6 py-12 text-center text-sm text-stone-500">
+                Loading workspace...
+              </div>
+            }
+          >
+            {view === 'scan' && (
+              <ImageAlignView
+                currentSong={activeSong}
+                onUseSong={handleAddAndOpenSong}
+                onAppendSections={handleAppendSections}
+                onReplaceCurrentSong={handleReplaceActiveSong}
+                onExportSong={(song) => setExportTarget(song)}
+                onOpenVoiceScan={() => setView('voice')}
+              />
+            )}
 
-          {view === 'songbook' && (
-            <SongbookView
-              songs={songs}
-              activeSongId={activeSong.id}
-              onOpenSong={(id) => {
-                setActiveSongId(id);
-                setTranspose(0);
-                setView('studio');
-              }}
-              onDuplicateSong={handleDuplicateSong}
-              onDeleteSong={handleDeleteSong}
-              onExportSong={(id) => {
-                const found = songs.find((s) => s.id === id);
-                if (found) setExportTarget(found);
-              }}
-              onCreateBlank={() => setShowSetupWizard(true)}
-            />
-          )}
-        </Suspense>
+            {view === 'songbook' && (
+              <SongbookView
+                songs={songs}
+                activeSongId={activeSong.id}
+                onOpenSong={(id) => {
+                  setActiveSongId(id);
+                  setTranspose(0);
+                  setView('studio');
+                }}
+                onDuplicateSong={handleDuplicateSong}
+                onDeleteSong={handleDeleteSong}
+                onExportSong={(id) => {
+                  const found = songs.find((s) => s.id === id);
+                  if (found) setExportTarget(found);
+                }}
+                onCreateBlank={() => setShowSetupWizard(true)}
+              />
+            )}
+          </Suspense>
+        </ViewErrorBoundary>
       </main>
 
       <footer className="border-t border-stone-200 bg-[#F6F6F4] no-print">
         <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-6 flex flex-wrap items-center justify-between gap-3 text-sm text-stone-700">
           <span className="font-medium">A production of Kakaos©</span>
+          <span className="text-xs text-stone-600">
+            Pitch &amp; note extraction by{' '}
+            <a
+              href="https://github.com/openvpi/GAME"
+              target="_blank"
+              rel="noreferrer"
+              className="underline hover:text-[#141416]"
+            >
+              OpenVPI GAME
+            </a>
+          </span>
           <span>We build things worth interacting with</span>
         </div>
       </footer>
+
+      <OfflineIndicator />
 
       {/* Floating Scroll & Hamburger Button — appears only when scrolling */}
       {showScrollButton && !menuOpen && (

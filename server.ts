@@ -624,15 +624,132 @@ function ensureKeyInEnvironment(): string | null {
 }
 
 const app = express();
-app.use(express.json({ limit: '45mb' }));
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '25mb' }));
+
+// Basic response hardening headers (safe inside AI Studio preview iframe)
+app.use((_req: Request, res: Response, next: express.NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Zero-dependency sliding-window rate limiter (protects Gemini quota & server CPU/RAM)
+type RateBucket = { timestamps: number[] };
+function createRateLimiter(opts: {
+  windowMs: number;
+  maxPerIp: number;
+  maxGlobal: number;
+  label: string;
+}) {
+  const buckets = new Map<string, RateBucket>();
+  let globalTimestamps: number[] = [];
+
+  const cleanup = setInterval(() => {
+    const cutoff = Date.now() - opts.windowMs;
+    for (const [ip, bucket] of buckets.entries()) {
+      bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+      if (bucket.timestamps.length === 0) buckets.delete(ip);
+    }
+    globalTimestamps = globalTimestamps.filter((t) => t > cutoff);
+  }, Math.max(30_000, Math.min(opts.windowMs, 120_000)));
+  if (typeof cleanup.unref === 'function') cleanup.unref();
+
+  return (req: Request, res: Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - opts.windowMs;
+    const rawIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const ip = rawIp.slice(0, 64);
+
+    globalTimestamps = globalTimestamps.filter((t) => t > cutoff);
+    if (globalTimestamps.length >= opts.maxGlobal) {
+      const retrySec = Math.max(5, Math.ceil((globalTimestamps[0] + opts.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        error: `The server is handling a lot of ${opts.label} requests right now. Please wait ${retrySec} seconds and try again.`,
+      });
+      return;
+    }
+
+    const bucket = buckets.get(ip) || { timestamps: [] };
+    bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+    if (bucket.timestamps.length >= opts.maxPerIp) {
+      const retrySec = Math.max(5, Math.ceil((bucket.timestamps[0] + opts.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        error: `Too many ${opts.label} requests from your device. Please wait ${retrySec} seconds and try again.`,
+      });
+      return;
+    }
+
+    bucket.timestamps.push(now);
+    buckets.set(ip, bucket);
+    globalTimestamps.push(now);
+    next();
+  };
+}
+
+const voiceRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxPerIp: 10,
+  maxGlobal: 40,
+  label: 'voice & note scan',
+});
+const voiceHourlyLimit = createRateLimiter({
+  windowMs: 60 * 60_000,
+  maxPerIp: 80,
+  maxGlobal: 300,
+  label: 'hourly voice transcription',
+});
+const scanRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxPerIp: 6,
+  maxGlobal: 25,
+  label: 'document scan',
+});
+const aiStudioRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxPerIp: 15,
+  maxGlobal: 60,
+  label: 'AI studio',
+});
+
+// Concurrency cap on GAME ONNX inference so parallel uploads cannot spike RAM/CPU
+const MAX_CONCURRENT_GAME = 2;
+let activeGameJobs = 0;
+
+async function runGameWithGuard(
+  audioBuf: Buffer,
+  mimeType: string,
+  preferredKey?: string
+): Promise<GameAnalysisResult> {
+  if (activeGameJobs >= MAX_CONCURRENT_GAME) {
+    const busyErr = new Error(
+      'GAME note analyzer is busy with another recording right now. Please wait a few seconds and try again.'
+    ) as Error & { status?: number };
+    busyErr.status = 503;
+    throw busyErr;
+  }
+  activeGameJobs += 1;
+  try {
+    return await analyzeAudioWithGame(audioBuf, mimeType, preferredKey);
+  } finally {
+    activeGameJobs = Math.max(0, activeGameJobs - 1);
+  }
+}
 
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    engine: 'GAME-INT8 (openvpi/GAME)',
+    activeGameJobs,
+    maxConcurrentGame: MAX_CONCURRENT_GAME,
+  });
 });
 
 // 1. Voice Scan: Single fast multimodal pass (audio -> transcript + punctuation + Sol-fa + Staff)
-app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
+app.post('/api/songs/transcribe-voice', voiceRateLimit, voiceHourlyLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
@@ -678,14 +795,21 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
     // Run OpenVPI GAME (INT8 ONNX) server-side to measure exact singing note boundaries,
     // repeated same-pitch notes, chromatic/minor inflections, and exact final ending note!
     let gameResult: GameAnalysisResult | null = null;
+    let gameErrorMessage: string | null = null;
     if (captureMode !== 'speak') {
       try {
-        gameResult = await analyzeAudioWithGame(decodedBuf, cleanMime, preferredKey);
+        gameResult = await runGameWithGuard(decodedBuf, cleanMime, preferredKey);
         console.info(
           `GAME extracted ${gameResult.notes.length} notes (${gameResult.detectedKey} ${gameResult.mode}, ending=${gameResult.endingSolfa}) in ${gameResult.processingMs}ms`
         );
       } catch (gameErr) {
-        console.warn('GAME note extraction skipped:', gameErr instanceof Error ? gameErr.message : gameErr);
+        const msg = gameErr instanceof Error ? gameErr.message : String(gameErr);
+        gameErrorMessage = msg;
+        if (/over 90 seconds/i.test(msg)) {
+          res.status(400).json({ error: msg, engine: 'GAME', fallbackUsed: false });
+          return;
+        }
+        console.warn('GAME note extraction failed:', msg);
       }
     }
 
@@ -837,13 +961,21 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
       );
     }
 
+    if (gameErrorMessage && captureMode !== 'speak') {
+      extraNotes.unshift(
+        `Notice: GAME note measurement did not complete (${gameErrorMessage}). Lyrics and Sol-fa below came from Gemini listening directly (fallback disclosed).`
+      );
+    }
+
     res.json({
       rawTranscript: parsed.rawTranscript || '',
       phrasingNotes: extraNotes,
       pitchCheck: parsed.pitchCheck,
       song: parsed.song,
-      engineUsed: gameResult ? `GAME + ${usedLabel}` : usedLabel,
+      engineUsed: gameResult ? `GAME + ${usedLabel}` : `${usedLabel} (GAME unavailable)`,
+      engine: gameResult ? 'GAME' : 'Gemini',
       usedFallback,
+      gameFallbackReason: gameErrorMessage || undefined,
       gameAnalysis: gameResult
         ? {
             detectedKey: gameResult.detectedKey,
@@ -868,34 +1000,53 @@ app.post('/api/songs/transcribe-voice', async (req: Request, res: Response) => {
   }
 });
 
-// 1a. Dedicated OpenVPI GAME Note Measurement Endpoint (fast vocal MIDI & Sol-fa extractor)
-app.post('/api/songs/game-scan', async (req: Request, res: Response) => {
+// 1a. Dedicated OpenVPI GAME Pitch & Note Endpoint (strictly NO hidden fallback)
+async function handleGamePitchNotes(req: Request, res: Response) {
   try {
     const { audioBase64, mimeType, preferredKey } = req.body ?? {};
     if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length < 32) {
-      res.status(400).json({ error: 'Please record or upload a valid audio clip first.' });
+      res.status(400).json({ error: 'Please record or upload a valid audio clip first.', engine: 'GAME', fallbackUsed: false });
       return;
     }
     const decodedBuf = decodeBase64Clean(audioBase64);
     if (!decodedBuf || decodedBuf.length < 128) {
-      res.status(400).json({ error: 'The audio clip is empty or too short.' });
+      res.status(400).json({ error: 'The audio clip is empty or too short.', engine: 'GAME', fallbackUsed: false });
+      return;
+    }
+    if (decodedBuf.length > 18 * 1024 * 1024) {
+      res.status(413).json({
+        error: 'Audio file is too large (max 18 MB). Please trim it to 90 seconds or shorter.',
+        engine: 'GAME',
+        fallbackUsed: false,
+      });
       return;
     }
     const cleanMime = canonicalizeAudioMime(mimeType, decodedBuf);
     if (!ALLOWED_AUDIO_MIMES.has(cleanMime)) {
-      res.status(400).json({ error: `Unsupported audio format: ${cleanMime}.` });
+      res.status(400).json({ error: `Unsupported audio format: ${cleanMime}.`, engine: 'GAME', fallbackUsed: false });
       return;
     }
-    const result = await analyzeAudioWithGame(decodedBuf, cleanMime, preferredKey);
-    res.json(result);
+    const result = await runGameWithGuard(decodedBuf, cleanMime, preferredKey);
+    res.json({
+      engine: 'GAME',
+      fallbackUsed: false,
+      ...result,
+    });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'GAME note measurement failed.';
-    res.status(500).json({ error: message });
+    const anyErr = err as { status?: number; message?: string };
+    const message = anyErr?.message || 'GAME note measurement failed.';
+    const status =
+      anyErr?.status ||
+      (/over 90 seconds/i.test(message) ? 400 : /did not detect clear sung notes/i.test(message) ? 422 : 500);
+    res.status(status).json({ error: message, engine: 'GAME', fallbackUsed: false });
   }
-});
+}
+
+app.post('/api/songs/pitch-notes', voiceRateLimit, voiceHourlyLimit, handleGamePitchNotes);
+app.post('/api/songs/game-scan', voiceRateLimit, voiceHourlyLimit, handleGamePitchNotes);
 
 // 1b. Fast Verbatim Speech Recognition Endpoint (dedicated gemini-3.5-transcribe)
-app.post('/api/songs/quick-transcribe', async (req: Request, res: Response) => {
+app.post('/api/songs/quick-transcribe', voiceRateLimit, voiceHourlyLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
@@ -952,7 +1103,7 @@ app.post('/api/songs/quick-transcribe', async (req: Request, res: Response) => {
 });
 
 // 2. Multi-Page PDF, Script Document & Image Scan, Alignment, and Mistake Balancing
-app.post('/api/songs/scan-pages', async (req: Request, res: Response) => {
+app.post('/api/songs/scan-pages', scanRateLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
@@ -1189,7 +1340,7 @@ app.post('/api/songs/scan-pages', async (req: Request, res: Response) => {
 });
 
 // 3. Fast Deep AI Check: Polish & Notate existing song in Studio (preserves purpose, instruments & SATB parts)
-app.post('/api/songs/refine', async (req: Request, res: Response) => {
+app.post('/api/songs/refine', aiStudioRateLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
@@ -1267,7 +1418,7 @@ app.post('/api/songs/refine', async (req: Request, res: Response) => {
 });
 
 // 4. Generate Song Score from Raw Lyrics
-app.post('/api/songs/generate-notation', async (req: Request, res: Response) => {
+app.post('/api/songs/generate-notation', aiStudioRateLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
@@ -1331,7 +1482,7 @@ app.post('/api/songs/generate-notation', async (req: Request, res: Response) => 
 
 // 6. AI Playback Arranger: Clarifies Sol-fa rhythm/phrasing (ensuring zero skipped notes or stuck sustains),
 //    fills missing tasteful chords, and returns optimal studio sound engine settings for Play All
-app.post('/api/songs/arrange-playback', async (req: Request, res: Response) => {
+app.post('/api/songs/arrange-playback', aiStudioRateLimit, async (req: Request, res: Response) => {
   const keyError = ensureKeyInEnvironment();
   if (keyError) {
     res.status(403).json({ error: keyError });
