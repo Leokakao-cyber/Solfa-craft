@@ -1,13 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Bell, LogIn, UserCheck } from 'lucide-react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { Bell, Menu } from 'lucide-react';
 import type { AppView, ScriptSetupConfig, Song, SongSection } from './types/song';
 import { SAMPLE_SONGS } from './lib/sampleSongs';
 import { createId } from './lib/musicUtils';
 import { getPurposeMeta } from './lib/solfaRules';
-import { auth, type UserProfile } from './lib/firebase';
-import { INITIAL_NOTIFICATIONS, type SolfaNotification } from './lib/notificationsData';
-import { HomeLandingView } from './components/HomeLandingView';
+import {
+  getCurrentUser,
+  signOutAccount,
+  type UserProfile,
+} from './lib/localAuth';
+import {
+  INITIAL_NOTIFICATIONS,
+  type SolfaNotification,
+} from './lib/notificationsData';
+import { AuthScreen } from './components/AuthScreen';
+import { AboutWelcomeView } from './components/AboutWelcomeView';
 import { StudioView } from './components/StudioView';
 import { VoiceScanView } from './components/VoiceScanView';
 import { ImageAlignView } from './components/ImageAlignView';
@@ -16,21 +23,26 @@ import { ExportModal } from './components/ExportModal';
 import { ScriptSetupModal } from './components/ScriptSetupModal';
 import { TourGuideModal } from './components/TourGuideModal';
 import { NotificationsModal } from './components/NotificationsModal';
+import { SuggestionBubble } from './components/SuggestionBubble';
+import { MenuDrawer } from './components/MenuDrawer';
 
 const STORAGE_KEY_SONGS = 'solfacraft.songs.v1';
 const STORAGE_KEY_ACTIVE = 'solfacraft.activeSongId.v1';
-const STORAGE_KEY_USER = 'solfacraft.user.v1';
 const STORAGE_KEY_TOUR_SEEN = 'solfacraft.tourSeen.v1';
 const STORAGE_KEY_NOTIFS = 'solfacraft.notifications.v1';
+const STORAGE_KEY_THEME = 'solfacraft.theme.v1';
 
-function loadInitialUser(): UserProfile | null {
+function loadInitialSongs(): Song[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_USER);
-    if (raw) return JSON.parse(raw) as UserProfile;
+    const raw = localStorage.getItem(STORAGE_KEY_SONGS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Song[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
   } catch {
-    // ignore storage errors
+    // ignore
   }
-  return null;
+  return SAMPLE_SONGS;
 }
 
 function loadInitialNotifications(): SolfaNotification[] {
@@ -41,24 +53,9 @@ function loadInitialNotifications(): SolfaNotification[] {
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     }
   } catch {
-    // ignore storage errors
+    // ignore
   }
   return INITIAL_NOTIFICATIONS;
-}
-
-function loadInitialSongs(): Song[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_SONGS);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Song[];
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return SAMPLE_SONGS;
 }
 
 function buildSongFromSetup(config: ScriptSetupConfig): Song {
@@ -80,12 +77,16 @@ function buildSongFromSetup(config: ScriptSetupConfig): Song {
           parts: isMulti
             ? {
                 S: '| d : r : m : f | s : - : - : - |',
-                A: config.purpose === 'duet-trio' || config.purpose === 'choir-satb' || config.purpose === 'hymn'
-                  ? '| s, : t, : d : r | m : - : - : - |'
-                  : '',
-                T: config.purpose === 'choir-satb' || config.purpose === 'hymn'
-                  ? '| m : f : s : l | s : - : - : - |'
-                  : '',
+                A:
+                  config.purpose === 'duet-trio' ||
+                  config.purpose === 'choir-satb' ||
+                  config.purpose === 'hymn'
+                    ? '| s, : t, : d : r | m : - : - : - |'
+                    : '',
+                T:
+                  config.purpose === 'choir-satb' || config.purpose === 'hymn'
+                    ? '| m : f : s : l | s : - : - : - |'
+                    : '',
                 B: '| d : s, : d : f, | d : - : - : - |',
                 inst: '',
               }
@@ -128,7 +129,7 @@ function buildSongFromSetup(config: ScriptSetupConfig): Song {
 }
 
 const NAV_ITEMS: Array<{ id: AppView; label: string }> = [
-  { id: 'home', label: 'Home' },
+  { id: 'home', label: 'About' },
   { id: 'studio', label: 'Studio' },
   { id: 'voice', label: 'Voice Scan' },
   { id: 'scan', label: 'Image Align' },
@@ -136,8 +137,15 @@ const NAV_ITEMS: Array<{ id: AppView; label: string }> = [
 ];
 
 export default function App() {
-  const [user, setUser] = useState<UserProfile | null>(loadInitialUser);
+  const [user, setUser] = useState<UserProfile | null>(getCurrentUser);
   const [view, setView] = useState<AppView>('home');
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEY_THEME) === 'dark';
+    } catch {
+      return false;
+    }
+  });
   const [songs, setSongs] = useState<Song[]>(loadInitialSongs);
   const [activeSongId, setActiveSongId] = useState<string>(() => {
     try {
@@ -151,94 +159,30 @@ export default function App() {
   const [transpose, setTranspose] = useState(0);
   const [exportTarget, setExportTarget] = useState<Song | null>(null);
   const [showSetupWizard, setShowSetupWizard] = useState(false);
-  const [notifications, setNotifications] = useState<SolfaNotification[]>(loadInitialNotifications);
+  const [notifications, setNotifications] = useState<SolfaNotification[]>(
+    loadInitialNotifications
+  );
   const [showNotifications, setShowNotifications] = useState(false);
   const [showTourGuide, setShowTourGuide] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
 
-  const activeSong = songs.find((s) => s.id === activeSongId) || songs[0] || SAMPLE_SONGS[0];
+  const activeSong =
+    songs.find((s) => s.id === activeSongId) || songs[0] || SAMPLE_SONGS[0];
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   useEffect(() => {
-    if (!auth) return;
-    const unsub = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser) {
-        setUser({
-          uid: fbUser.uid,
-          email: fbUser.email,
-          displayName: fbUser.displayName || (fbUser.isAnonymous ? 'Guest Musician' : fbUser.email?.split('@')[0] || 'Musician'),
-          isAnonymous: fbUser.isAnonymous,
-          photoURL: fbUser.photoURL,
-        });
-      }
-    });
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
     try {
-      if (user) {
-        localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
-      } else {
-        localStorage.removeItem(STORAGE_KEY_USER);
-      }
+      localStorage.setItem(STORAGE_KEY_THEME, darkMode ? 'dark' : 'light');
     } catch {
       // ignore
     }
-  }, [user]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(notifications));
-    } catch {
-      // ignore
-    }
-  }, [notifications]);
-
-  const navigateToView = (target: AppView) => {
-    if (target !== 'home' && !user) {
-      setView('home');
-      setTimeout(() => {
-        document.getElementById('auth-section')?.scrollIntoView({ behavior: 'smooth' });
-      }, 50);
-      return;
-    }
-    setView(target);
-  };
-
-  const handleUserLogin = (profile: UserProfile) => {
-    setUser(profile);
-    try {
-      const seen = localStorage.getItem(STORAGE_KEY_TOUR_SEEN);
-      if (!seen) {
-        setShowTourGuide(true);
-        localStorage.setItem(STORAGE_KEY_TOUR_SEEN, '1');
-      } else {
-        setView('studio');
-      }
-    } catch {
-      setView('studio');
-    }
-  };
-
-  const handleUserLogout = async () => {
-    try {
-      if (auth) await signOut(auth);
-    } catch {
-      // ignore sign-out errors
-    }
-    setUser(null);
-    setView('home');
-  };
-
-  const handleMarkAllRead = () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-  };
+  }, [darkMode]);
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_SONGS, JSON.stringify(songs));
     } catch {
-      // ignore quota errors
+      // ignore
     }
   }, [songs]);
 
@@ -249,6 +193,35 @@ export default function App() {
       // ignore
     }
   }, [activeSong.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_NOTIFS, JSON.stringify(notifications));
+    } catch {
+      // ignore
+    }
+  }, [notifications]);
+
+  const handleAuthenticated = (profile: UserProfile, isNewUser: boolean) => {
+    setUser(profile);
+    // Always show About SolfaCraft (by KAKAO) right after login/signup
+    setView('home');
+    if (isNewUser) {
+      try {
+        if (!localStorage.getItem(STORAGE_KEY_TOUR_SEEN)) {
+          localStorage.setItem(STORAGE_KEY_TOUR_SEEN, '1');
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleSignOut = () => {
+    signOutAccount();
+    setUser(null);
+    setView('home');
+  };
 
   const handleUpdateSong = (nextSong: Song) => {
     setSongs((prev) => prev.map((s) => (s.id === nextSong.id ? nextSong : s)));
@@ -319,17 +292,52 @@ export default function App() {
     });
   };
 
+  // App-style first screen: Login / Register ONLY (no Home page, no Guest access)
+  if (!user) {
+    return (
+      <>
+        <AuthScreen
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+          onAuthenticated={handleAuthenticated}
+        />
+        <SuggestionBubble darkMode={darkMode} />
+      </>
+    );
+  }
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F6F6F4] text-[#141416]">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 bg-[#F6F6F4]/95 backdrop-blur border-b border-stone-200 no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-4 md:gap-8">
+    <div
+      className={`min-h-screen flex flex-col transition-colors ${
+        darkMode
+          ? 'bg-[#090B0A] text-[#F2F5F3]'
+          : 'bg-[#F4F7F5] text-[#111513]'
+      }`}
+    >
+      {/* Top Bar */}
+      <header
+        className={`sticky top-0 z-40 backdrop-blur border-b no-print ${
+          darkMode
+            ? 'bg-[#090B0A]/95 border-emerald-900/40'
+            : 'bg-[#F4F7F5]/95 border-stone-200'
+        }`}
+      >
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-4">
           <button
             type="button"
-            onClick={() => setView('home')}
-            className="font-display text-xl font-semibold tracking-tight text-[#141416] whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => setView('studio')}
+            className="flex flex-col items-start leading-tight whitespace-nowrap shrink-0 cursor-pointer"
           >
-            SolfaCraft
+            <span className="font-display text-lg font-bold tracking-tight">
+              SolfaCraft
+            </span>
+            <span
+              className={`text-[10px] font-semibold ${
+                darkMode ? 'text-emerald-400' : 'text-emerald-700'
+              }`}
+            >
+              by KAKAO
+            </span>
           </button>
 
           <nav
@@ -342,11 +350,13 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => navigateToView(item.id)}
+                  onClick={() => setView(item.id)}
                   className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'border-blue-700 text-[#141416]'
-                      : 'border-transparent text-stone-600 hover:text-[#141416]'
+                      ? 'border-emerald-500 font-semibold'
+                      : darkMode
+                      ? 'border-transparent text-stone-400 hover:text-white'
+                      : 'border-transparent text-stone-600 hover:text-[#111513]'
                   }`}
                 >
                   {item.label}
@@ -355,55 +365,53 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setShowNotifications(true)}
               aria-label="Notifications and updates"
-              className="relative p-2 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
+              className={`relative p-2 rounded-lg border transition-colors cursor-pointer ${
+                darkMode
+                  ? 'border-stone-700 bg-[#111513] text-stone-200 hover:bg-emerald-950/60'
+                  : 'border-stone-200 bg-white text-stone-700 hover:bg-emerald-50'
+              }`}
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-blue-700 text-white text-[10px] font-bold flex items-center justify-center">
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[10px] font-bold flex items-center justify-center">
                   {unreadCount}
                 </span>
               )}
             </button>
 
-            {user ? (
-              <button
-                type="button"
-                onClick={() => setView('home')}
-                title={user.displayName || user.email || 'Account'}
-                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
-              >
-                <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
-                <span className="max-w-[90px] truncate">{user.displayName || 'Account'}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => navigateToView('studio')}
-                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors cursor-pointer"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                Sign In
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => setExportTarget(activeSong)}
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-[#141416] text-white hover:bg-[#27272A] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Export Score
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMenu(true)}
+              aria-label="Open menu"
+              className={`p-2 rounded-lg border transition-colors cursor-pointer ${
+                darkMode
+                  ? 'border-stone-700 bg-[#111513] text-stone-200 hover:bg-emerald-950/60'
+                  : 'border-stone-200 bg-white text-stone-700 hover:bg-emerald-50'
+              }`}
+            >
+              <Menu className="w-4 h-4" />
             </button>
           </div>
         </div>
 
         <nav
           aria-label="Mobile navigation"
-          className="md:hidden flex items-center gap-4 px-5 py-2 border-t border-stone-200 overflow-x-auto text-xs font-medium"
+          className={`md:hidden flex items-center gap-4 px-5 py-2 border-t overflow-x-auto text-xs font-medium ${
+            darkMode ? 'border-stone-800' : 'border-stone-200'
+          }`}
         >
           {NAV_ITEMS.map((item) => {
             const active = view === item.id;
@@ -411,10 +419,12 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => navigateToView(item.id)}
+                onClick={() => setView(item.id)}
                 className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'border-blue-700 text-[#141416]'
+                    ? 'border-emerald-500 font-semibold'
+                    : darkMode
+                    ? 'border-transparent text-stone-400'
                     : 'border-transparent text-stone-600'
                 }`}
               >
@@ -427,12 +437,11 @@ export default function App() {
 
       <main className="flex-1 w-full max-w-[1200px] mx-auto px-5 md:px-8 py-7 md:py-9">
         {view === 'home' && (
-          <HomeLandingView
+          <AboutWelcomeView
             user={user}
-            onEnterStudio={() => navigateToView('studio')}
+            darkMode={darkMode}
+            onContinueToStudio={() => setView('studio')}
             onStartTour={() => setShowTourGuide(true)}
-            onUserLogin={handleUserLogin}
-            onUserLogout={handleUserLogout}
           />
         )}
 
@@ -481,12 +490,33 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-stone-200 bg-[#F6F6F4] no-print">
-        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-5 flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500">
-          <span>SolfaCraft · Tonic Sol-fa, SATB &amp; Staff Notation Studio</span>
-          <span>Scripts save automatically on this device · Export anytime to PDF or Word</span>
+      <footer
+        className={`border-t no-print ${
+          darkMode
+            ? 'border-stone-800 bg-[#090B0A] text-stone-400'
+            : 'border-stone-200 bg-[#F4F7F5] text-stone-500'
+        }`}
+      >
+        <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span>SolfaCraft · Made by KAKAO</span>
+          <span>Scripts save automatically on this device · Export to PDF or Word</span>
         </div>
       </footer>
+
+      {/* Draggable Suggestion Bubble on Left Side */}
+      <SuggestionBubble darkMode={darkMode} />
+
+      {/* Hamburger Menu Drawer */}
+      <MenuDrawer
+        isOpen={showMenu}
+        onClose={() => setShowMenu(false)}
+        user={user}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+        onNavigate={(target) => setView(target)}
+        onLaunchTour={() => setShowTourGuide(true)}
+        onSignOut={handleSignOut}
+      />
 
       {showSetupWizard && (
         <ScriptSetupModal
@@ -506,14 +536,16 @@ export default function App() {
       <TourGuideModal
         isOpen={showTourGuide}
         onClose={() => setShowTourGuide(false)}
-        onNavigateToView={(target) => navigateToView(target)}
+        onNavigateToView={(target) => setView(target)}
       />
 
       <NotificationsModal
         isOpen={showNotifications}
         onClose={() => setShowNotifications(false)}
         notifications={notifications}
-        onMarkAllAsRead={handleMarkAllRead}
+        onMarkAllAsRead={() =>
+          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
+        }
         onLaunchTour={() => {
           setShowNotifications(false);
           setShowTourGuide(true);
