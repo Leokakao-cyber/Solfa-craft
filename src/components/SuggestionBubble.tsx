@@ -32,7 +32,9 @@ export function SuggestionBubble({ darkMode }: SuggestionBubbleProps) {
   const [open, setOpen] = useState(false);
   const [category, setCategory] = useState<'suggestion' | 'bug' | 'feature'>('suggestion');
   const [message, setMessage] = useState('');
+  const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
+  const [sentViaEmail, setSentViaEmail] = useState(false);
   const [history, setHistory] = useState<SuggestionEntry[]>(loadSuggestions);
 
   const draggingRef = useRef(false);
@@ -65,10 +67,36 @@ export function SuggestionBubble({ darkMode }: SuggestionBubbleProps) {
     draggingRef.current = false;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = message.trim();
-    if (!trimmed) return;
+    if (!trimmed || sending) return;
+
+    setSending(true);
+    let emailed = false;
+
+    const accessKey =
+      import.meta.env.VITE_WEB3FORMS_ACCESS_KEY ||
+      '051d02d5-c2d4-4978-92ae-0f72d1d0fc45';
+    if (accessKey && accessKey !== 'YOUR_WEB3FORMS_ACCESS_KEY') {
+      try {
+        const res = await fetch('https://api.web3forms.com/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            access_key: accessKey,
+            subject: `[SolfaCraft ${category.toUpperCase()}] New Feedback`,
+            from_name: 'SolfaCraft App',
+            category,
+            message: trimmed,
+          }),
+        });
+        if (res.ok) emailed = true;
+      } catch {
+        // Offline or network error — fall back to local save
+      }
+    }
+
     const entry: SuggestionEntry = {
       id: `sg_${Date.now()}`,
       category,
@@ -83,7 +111,9 @@ export function SuggestionBubble({ darkMode }: SuggestionBubbleProps) {
       // ignore
     }
     setMessage('');
+    setSentViaEmail(emailed);
     setSent(true);
+    setSending(false);
   };
 
   return (
@@ -143,8 +173,9 @@ export function SuggestionBubble({ darkMode }: SuggestionBubbleProps) {
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 flex items-center gap-3 text-xs">
                   <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
                   <span>
-                    Thank you! Your note has been saved and queued for review by
-                    the KAKAO team.
+                    {sentViaEmail
+                      ? 'Sent! Your feedback has been emailed to the KAKAO team.'
+                      : 'Thank you! Your note has been saved and queued for review by the KAKAO team.'}
                   </span>
                 </div>
               ) : (
@@ -189,9 +220,10 @@ export function SuggestionBubble({ darkMode }: SuggestionBubbleProps) {
 
                   <button
                     type="submit"
-                    className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                    disabled={sending}
+                    className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Send className="w-3.5 h-3.5" /> Submit Feedback
+                    <Send className="w-3.5 h-3.5" /> {sending ? 'Sending...' : 'Submit Feedback'}
                   </button>
                 </form>
               )}
